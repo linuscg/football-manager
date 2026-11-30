@@ -3,7 +3,7 @@ import { useCrewStore } from '../store/useCrewStore'
 import { useCrewPeopleStore } from '../store/useCrewPeopleStore'
 import { useNewStartersStore } from '../store/useNewStartersStore'
 import { getRateCalc, deriveRates } from '../lib/rateCalc'
-import { parseCrewXlsx, parseCrewSheetGrid, buildCrewImportDiff } from '../lib/crewXlsxImport'
+import { parseCrewXlsx, parseCrewSheetGrid, buildCrewImportDiff, crewTabOf, crewTabFields, CREW_TAB_LABEL } from '../lib/crewXlsxImport'
 import { parseCSV } from '../lib/csv'
 import { syncFulltimeBookings } from '../lib/fulltimeBookingSync'
 import { supabase } from '../lib/supabase'
@@ -1038,7 +1038,7 @@ const ResourceRow = memo(function ResourceRow({
             if (onRowContextMenu) {
               e.preventDefault()
               const cls = activeTab === 'crew'
-                ? (resource.crewClass ?? 'additional')
+                ? crewTabOf(resource.crewClass, resource.isVendorCrew)
                 : (resource.equipClass ?? 'ros')
               onRowContextMenu(resource.id, activeTab, cls, resource.name, e.clientX, e.clientY)
             }
@@ -1221,9 +1221,11 @@ const ResourceRow = memo(function ResourceRow({
           const isSubUnit = !!spec.subUnitCategory
           const statusCls = status === 'unavailable' ? 'pm-g-cell--unavail'
                           : status ? `pm-g-cell--${status}` : ''
+          const noCater = !!status && booking?.catering === false
           const cls = [
             'pm-g-cell',
             statusCls,
+            noCater ? 'pm-g-cell--nocater' : '',
             spec.subUnitCategory === 'prep'      ? 'cell-prep'      : '',
             spec.subUnitCategory === 'splinter'  ? 'cell-splinter'  : '',
             spec.subUnitCategory === 'rehearsal' ? 'cell-rehearsal' : '',
@@ -1252,7 +1254,7 @@ const ResourceRow = memo(function ResourceRow({
                 unitLabel
                   ? (status ? `${unitLabel}: ${status}` : `${unitLabel} unit — click to assign`)
                   : status
-                    ? `${status.charAt(0).toUpperCase() + status.slice(1)} — drag to paint more`
+                    ? `${status.charAt(0).toUpperCase() + status.slice(1)}${noCater ? ' · working, no catering (O)' : ''} — drag to paint more`
                     : (isShootDay || !spec.isWeekend)
                       ? 'Click or drag to paint'
                       : 'Click to mark (weekend — drag skips this)'
@@ -1282,7 +1284,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
   const [search, setSearch] = useState('')
   const [crewClassTab, setCrewClassTab] = useState(() => {
     const saved = localStorage.getItem('fm_gantt_crew_class')
-    return saved === 'fulltime' || saved === 'additional' ? saved : 'fulltime'
+    return saved === 'fulltime' || saved === 'additional' || saved === 'vendor' ? saved : 'fulltime'
   })
   const [equipClassTab, setEquipClassTab] = useState(() => {
     const saved = localStorage.getItem('fm_gantt_equip_class')
@@ -1510,10 +1512,10 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
   // group heading says which tab the rows belong to.
   const q = search.trim().toLowerCase()
   const qDigits = q.replace(/\D/g, '')
-  const classOf = r => effTab === 'crew' ? (r.crewClass ?? 'additional') : (r.equipClass ?? 'ros')
-  const CLASS_ORDER = effTab === 'crew' ? ['fulltime', 'additional'] : ['ros', 'additional']
+  const classOf = r => effTab === 'crew' ? crewTabOf(r.crewClass, r.isVendorCrew) : (r.equipClass ?? 'ros')
+  const CLASS_ORDER = effTab === 'crew' ? ['fulltime', 'additional', 'vendor'] : ['ros', 'additional']
   const CLASS_LABEL = effTab === 'crew'
-    ? { fulltime: 'Full-Time', additional: 'Additional' }
+    ? CREW_TAB_LABEL
     : { ros: 'Run of Show', additional: 'Additional' }
   function matchesSearch(r) {
     const text = [r.name, r.role, r.department, r.category, r.contactEmail, r.contactPhone, r.vendor]
@@ -1597,7 +1599,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
 
   function handleAddResource() {
     if (effTab === 'crew' && classFilter) {
-      addResource(effTab, { crewClass: classFilter })
+      addResource(effTab, crewTabFields(classFilter))
     } else if (effTab === 'equipment' && classFilter) {
       addResource(effTab, { equipClass: classFilter })
     } else {
@@ -1946,9 +1948,9 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
     const inserted = await importResources(
       effTab,
       mapped,
-      effTab === 'crew' && classFilter      ? { crewClass: classFilter }
+      effTab === 'crew' && classFilter      ? { crewClass: crewTabFields(classFilter).crewClass }
       : effTab === 'equipment' && classFilter ? { equipClass: classFilter }
-      : {}
+      : {},
     )
     setImportMsg({ count: inserted.length, type: effTab })
     setTimeout(() => setImportMsg(null), 4000)
@@ -1967,6 +1969,12 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
     // columns and triggers the fulltime booking sync on hire-date changes.
     for (const entry of selectedChanged) {
       for (const ch of entry.changes) {
+        if (ch.field === 'crewTab') {
+          const f = crewTabFields(ch.value)
+          updateResource(entry.resource.id, 'crewClass', f.crewClass)
+          updateResource(entry.resource.id, 'isVendorCrew', f.isVendorCrew)
+          continue
+        }
         updateResource(entry.resource.id, ch.field, ch.to)
       }
       // When BOTH hire dates change in one import, the per-field syncs above
@@ -1987,43 +1995,59 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
       applied++
     }
 
-    // New people: bulk insert with the full detail field set.
+    // New people: bulk insert with the full detail field set — each onto the
+    // tab its sheet section says (Full-Time / Additional / Vendor), else the
+    // active tab.
     if (selectedNew.length) {
-      const crewClass = classFilter ?? 'additional'
-      const rows = selectedNew.map(p => ({
-        name:            p.name,
-        role:            p.role,
-        department:      p.department,
-        contactEmail:    p.email,
-        contactPhone:    p.phone,
-        agent:           p.agent,
-        taxStatus:       p.taxStatus,
-        boxPw:           p.boxPw ?? '',
-        carAllowance:    p.carAllowance ?? '',
-        otRate:          p.otOverride ?? '',
-        sixthDayRate:    p.sixthOverride ?? '',
-        seventhDayRate:  p.seventhOverride ?? '',
-        dealMemoEmailed: p.dealMemoEmailed,
-        dealMemoDrafted: p.dealMemoDrafted,
-        dealMemoSent:    p.dealMemoSent,
-        costAmount:      p.weeklyRate != null ? String(p.weeklyRate) : '',
-        costType:        p.weeklyRate != null ? 'weekly' : 'daily',
-        hireStartDate:   p.startDate,
-        hireEndDate:     p.endDate,
-        level:           5,
-      }))
-      const inserted = await importResources('crew', rows, { crewClass })
-      applied += inserted.length
-      syncedIds.push(...inserted.map(r => r.id))
+      const byTab = new Map()
+      for (const p of selectedNew) {
+        const tab = p.crewClass ? crewTabOf(p.crewClass, p.vendor) : (classFilter ?? 'additional')
+        if (!byTab.has(tab)) byTab.set(tab, [])
+        byTab.get(tab).push(p)
+      }
+      for (const [tab, people] of byTab) {
+        const { crewClass, isVendorCrew } = crewTabFields(tab)
+        const rows = people.map(p => ({
+          name:            p.name,
+          role:            p.role,
+          department:      p.department,
+          contactEmail:    p.email,
+          contactPhone:    p.phone,
+          agent:           p.agent,
+          taxStatus:       p.taxStatus,
+          boxPw:           p.boxPw ?? '',
+          carAllowance:    p.carAllowance ?? '',
+          otRate:          p.otOverride ?? '',
+          sixthDayRate:    p.sixthOverride ?? '',
+          seventhDayRate:  p.seventhOverride ?? '',
+          dealMemoEmailed: p.dealMemoEmailed,
+          dealMemoDrafted: p.dealMemoDrafted,
+          dealMemoSent:    p.dealMemoSent,
+          dealMemoExecuted: p.dealMemoExecuted,
+          payrollForwarded: p.payrollForwarded,
+          teamEngine:      p.teamEngine,
+          shootCrew:       p.shootCrew,
+          rtwCheck:        p.rtwCheck,
+          isVendorCrew,
+          costAmount:      p.weeklyRate != null ? String(p.weeklyRate) : '',
+          costType:        p.weeklyRate != null ? 'weekly' : 'daily',
+          hireStartDate:   p.startDate,
+          hireEndDate:     p.endDate,
+          level:           5,
+        }))
+        const inserted = await importResources('crew', rows, { crewClass })
+        applied += inserted.length
+        syncedIds.push(...inserted.map(r => r.id))
 
-      // Fulltime hires with both dates → auto-book their weekdays.
-      if (crewClass === 'fulltime') {
-        for (const r of inserted) {
-          if (r.hireStartDate) {
-            try {
-              await syncFulltimeBookings(supabase, r.id, r.hireStartDate, r.hireEndDate || null)
-            } catch (err) {
-              console.error('[xlsx import] booking sync failed for', r.name, err)
+        // Fulltime hires with both dates → auto-book their weekdays.
+        if (crewClass === 'fulltime') {
+          for (const r of inserted) {
+            if (r.hireStartDate) {
+              try {
+                await syncFulltimeBookings(supabase, r.id, r.hireStartDate, r.hireEndDate || null)
+              } catch (err) {
+                console.error('[xlsx import] booking sync failed for', r.name, err)
+              }
             }
           }
         }
@@ -2100,7 +2124,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
   if (error)   return <div className="gantt-state-msg gantt-state-error">Error: {error}</div>
 
   const typeLabel = effTab === 'crew' ? 'Crew Member' : 'Equipment'
-  const crewClassLabel = classFilter === 'fulltime' ? 'full-time' : 'additional'
+  const crewClassLabel = classFilter === 'fulltime' ? 'full-time' : classFilter === 'vendor' ? 'vendor' : 'additional'
   const activePaint = PAINT_MODES.find(m => m.value === paintMode)
 
   return (
@@ -2123,6 +2147,8 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
               onClick={() => switchCrewClassTab('fulltime')}>Full-Time</button>
             <button className={`gantt-tab${crewClassTab === 'additional' ? ' active' : ''}`}
               onClick={() => switchCrewClassTab('additional')}>Additional</button>
+            <button className={`gantt-tab${crewClassTab === 'vendor' ? ' active' : ''}`}
+              onClick={() => switchCrewClassTab('vendor')}>Vendor</button>
           </div>
         )}
         {mode === 'equipment' && (
@@ -2486,16 +2512,20 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
             >
               <div className="gantt-row-menu-name">{rowMenu.name || 'Unnamed'}</div>
               {rowMenu.rowType === 'crew' ? (
-                <button
-                  className="gantt-row-menu-item"
-                  onClick={() => {
-                    const next = rowMenu.cls === 'fulltime' ? 'additional' : 'fulltime'
-                    updateResource(rowMenu.resourceId, 'crewClass', next)
-                    setRowMenu(null)
-                  }}
-                >
-                  Move to {rowMenu.cls === 'fulltime' ? 'Additional Crew' : 'Full-Time Crew'}
-                </button>
+                ['fulltime', 'additional', 'vendor'].filter(t => t !== rowMenu.cls).map(t => (
+                  <button
+                    key={t}
+                    className="gantt-row-menu-item"
+                    onClick={() => {
+                      const f = crewTabFields(t)
+                      updateResource(rowMenu.resourceId, 'crewClass', f.crewClass)
+                      updateResource(rowMenu.resourceId, 'isVendorCrew', f.isVendorCrew)
+                      setRowMenu(null)
+                    }}
+                  >
+                    Move to {CREW_TAB_LABEL[t]} Crew
+                  </button>
+                ))
               ) : (
                 <button
                   className="gantt-row-menu-item"

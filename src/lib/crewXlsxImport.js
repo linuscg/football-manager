@@ -158,9 +158,51 @@ export class CrewTemplateError extends Error {
   }
 }
 
+// ─── Sheet sections ──────────────────────────────────────────────────────────
+// The tracker is split into sections, top to bottom:
+//   cast / stand-ins / stunt performers  (department headers CAST, STAND INS…)
+//   full-time crew                       (the departments that follow)
+//   DAILY CREW   → Additional tab        (marker text in an early column)
+//   VENDOR CREW  → Vendor tab
+// Cast and stand-in rows are skipped (cast lives in the Schedule's cast list);
+// stunt performers come through on the Additional tab.
+export const SECTION_MARKERS = [
+  [/^(daily|additional)\s+crew$|^dailies$/i,      'additional'],
+  [/^vendor\s+crew$|^vendors?$/i,                 'vendor'],
+  [/^(full[\s-]?time|contract|weekly)\s+crew$/i,  'fulltime'],
+]
+export const SKIP_DEPT_RE  = /^cast\b|stand[\s-]*ins?\b|^doubles\b/i
+export const STUNT_PERF_RE = /stunt\s+perf/i
+
+// Department headings sit in column A on most rows (merged across), in the
+// Name column on others, and occasionally slip into Role ("SET DEC DAILIES").
+// Column A also holds deal-memo statuses, which must not read as headings.
+const STATUS_RE = /^(true|false|yes|no|y|n|x|o|n\/?a|tbc|us|uk|buy[\s-]*out|abtl.*|need .*|\?+)$/i
+function deptHeading(text, nameCol, roleCol) {
+  const filled = []
+  for (let c = 0; c <= Math.max(nameCol, roleCol); c++) if (text(c)) filled.push(c)
+  if (filled.length !== 1) return null
+  const c = filled[0], t = text(c)
+  if (STATUS_RE.test(t) || !/[a-z]/i.test(t)) return null
+  if (c < nameCol) return t
+  if (c === roleCol) return /\bdailies$/i.test(t) ? t : null
+  return null   // Name column: handled by the caller (may be a person)
+}
+
+// Section marker in any column up to (and including) the name column.
+function sectionMarkerAt(cell, r, nameCol) {
+  for (let c = 0; c <= nameCol; c++) {
+    const t = strVal(cell(r, c))
+    if (!t) continue
+    for (const [re, section] of SECTION_MARKERS) if (re.test(t)) return section
+  }
+  return null
+}
+
 // Shared grid walk: `cell(r, c)` returns { v, f? } or undefined. Checks the
 // template header then extracts person objects (department-header rows set
-// the department for the rows beneath).
+// the department for the rows beneath; section markers set which crew tab
+// each person belongs on — person.crewClass + person.vendor).
 function parseGrid(cell, lastRow, lastCol) {
   const head = findHeader(cell, lastRow, lastCol)
   if (!head) {
@@ -171,8 +213,23 @@ function parseGrid(cell, lastRow, lastCol) {
 
   const people = []
   let department = ''
+  let section = 'fulltime'     // until a DAILY CREW / VENDOR CREW marker
+  let skipDept = false         // inside CAST / STAND INS
+  let stuntPerf = false        // inside STUNT PERFORMERS (→ Additional)
 
   for (let r = headerRow + 1; r <= lastRow; r++) {
+    const marker = col.name !== undefined ? sectionMarkerAt(cell, r, col.name) : null
+    if (marker && !strVal(at(r, 'role'))) {
+      section = marker; department = ''; skipDept = false; stuntPerf = false
+      continue
+    }
+    const setDept = d => {
+      department = d
+      skipDept  = section === 'fulltime' && SKIP_DEPT_RE.test(d)
+      stuntPerf = section === 'fulltime' && STUNT_PERF_RE.test(d)
+    }
+    const heading = deptHeading(c => strVal(cell(r, c)), col.name ?? 0, col.role ?? 0)
+    if (heading) { setDept(heading); continue }
     const name = strVal(at(r, 'name'))
     if (!name) continue                       // no Name value → skip
     const role = strVal(at(r, 'role'))
@@ -182,13 +239,17 @@ function parseGrid(cell, lastRow, lastCol) {
     const hasPersonData = ['email', 'phone', 'agent', 'shootCrew', 'rtwCheck', 'startDate', 'endDate']
       .some(k => strVal(at(r, k)) && !/^n\/?a$/i.test(strVal(at(r, k))))
     if (!role && !hasPersonData) {
-      department = name
+      setDept(name)
       continue
     }
+    if (skipDept) continue
+    const crewClass = section === 'fulltime' && !stuntPerf ? 'fulltime' : 'additional'
     people.push({
       name,
       role,
       department,
+      crewClass,
+      vendor:          section === 'vendor',
       email:           strVal(at(r, 'email')),
       phone:           strVal(at(r, 'phone')),
       agent:           strVal(at(r, 'agent')),
@@ -277,6 +338,20 @@ const DIFF_FIELDS = [
 
 const normName = s => String(s ?? '').trim().toLowerCase()
 
+// Crew tab = crew_class + is_vendor_crew. Vendor crew are additional crew
+// (booked by the day — catering, call sheet and timesheets treat them so)
+// shown on their own tab.
+export const CREW_TAB_LABEL = { fulltime: 'Full-Time', additional: 'Additional', vendor: 'Vendor' }
+export function crewTabOf(crewClass, isVendor) {
+  if ((crewClass ?? 'additional') === 'fulltime') return 'fulltime'
+  return isVendor ? 'vendor' : 'additional'
+}
+export function crewTabFields(tab) {
+  return tab === 'fulltime' ? { crewClass: 'fulltime', isVendorCrew: false }
+       : tab === 'vendor'   ? { crewClass: 'additional', isVendorCrew: true }
+       : { crewClass: 'additional', isVendorCrew: false }
+}
+
 // Diff parsed people against existing crew resources (ALL classes).
 // Returns { newPeople, changed, unchangedCount, ambiguous }.
 //   newPeople: person objects not matching any existing resource by name
@@ -351,6 +426,13 @@ export function buildCrewImportDiff(people, crewResources) {
         const ev = String(match[res] ?? '').trim()
         if (sv !== ev) changes.push({ field: res, label, from: ev, to: sv })
       }
+    }
+
+    // Which crew tab the sheet puts them on (Full-Time / Additional / Vendor)
+    if (person.crewClass) {
+      const want = crewTabOf(person.crewClass, person.vendor)
+      const have = crewTabOf(match.crewClass ?? 'additional', match.isVendorCrew)
+      if (want !== have) changes.push({ field: 'crewTab', label: 'Tab', from: CREW_TAB_LABEL[have], to: CREW_TAB_LABEL[want], value: want })
     }
 
     if (changes.length) changed.push({ resource: match, person, changes })

@@ -199,8 +199,64 @@ function dayColumnDates(values: any[][], headerRow: number): Map<number, string>
   return out
 }
 
+// ─── Sheet sections (mirror of src/lib/crewXlsxImport.js) ────────────────────
+// cast / stand-ins / stunt performers → full-time departments → DAILY CREW
+// (Additional tab) → VENDOR CREW (Vendor tab). Cast + stand-in rows are
+// skipped; stunt performers go on the Additional tab.
+const SECTION_MARKERS: Array<[RegExp, string]> = [
+  [/^(daily|additional)\s+crew$|^dailies$/i, 'additional'],
+  [/^vendor\s+crew$|^vendors?$/i, 'vendor'],
+  [/^(full[\s-]?time|contract|weekly)\s+crew$/i, 'fulltime'],
+]
+const SKIP_DEPT_RE = /^cast\b|stand[\s-]*ins?\b|^doubles\b/i
+const STUNT_PERF_RE = /stunt\s+perf/i
+// Department headings sit in column A on most rows (merged across), in the
+// Name column on others, and occasionally slip into Role ("SET DEC DAILIES").
+// Column A also holds deal-memo statuses, which must not read as headings.
+const STATUS_RE = /^(true|false|yes|no|y|n|x|o|n\/?a|tbc|us|uk|buy[\s-]*out|abtl.*|need .*|\?+)$/i
+function deptHeading(text: (c: number) => string, nameCol: number, roleCol: number): string | null {
+  const filled: number[] = []
+  for (let c = 0; c <= Math.max(nameCol, roleCol); c++) if (text(c)) filled.push(c)
+  if (filled.length !== 1) return null
+  const c = filled[0], t = text(c)
+  if (STATUS_RE.test(t) || !/[a-z]/i.test(t)) return null
+  if (c < nameCol) return t
+  if (c === roleCol) return /\bdailies$/i.test(t) ? t : null
+  return null   // Name column: handled by the caller (may be a person)
+}
+
+// ─── Day marks ───────────────────────────────────────────────────────────────
+//   X = working + catering      O = working, no catering
+//   cell background green / white → booked;  strong orange → on hold (TBD)
+//   "?" marks → on hold.  "n/a" / blank → nothing.
+// The weekend columns' pale orange (#F9CB9C) is NOT the TBD orange (#FF9900),
+// so only saturated, mid-lightness oranges count as holds.
+function hexToHsl(hex: string | null) {
+  if (!hex) return null
+  const n = parseInt(hex.slice(1), 16)
+  const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), l = (max + min) / 2
+  if (max === min) return { h: 0, s: 0, l }
+  const d = max - min
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  const h = max === r ? ((g - b) / d + (g < b ? 6 : 0)) : max === g ? (b - r) / d + 2 : (r - g) / d + 4
+  return { h: h * 60, s, l }
+}
+const isTbdOrange = (hex: string | null) => {
+  const c = hexToHsl(hex)
+  return !!c && c.h >= 18 && c.h <= 45 && c.s >= 0.6 && c.l <= 0.7
+}
+const FULLTIME_DAYS_FROM_SHEET = false
+type Mark = { status: 'booked' | 'hold'; catering: boolean }
+function markOf(text: string, hex: string | null): Mark | null {
+  const t = text.trim().toUpperCase()
+  if (!t || /^N\/?A$/.test(t)) return null
+  const hold = isTbdOrange(hex) || /^\?+$/.test(t)
+  return { status: hold ? 'hold' : 'booked', catering: t !== 'O' }
+}
+
 // deno-lint-ignore no-explicit-any
-function parsePeople(values: any[][], formulas: any[][]): any[] {
+function findHeader(values: any[][], formulas: any[][]) {
   const cell = (r: number, c: number): Cell => {
     const v = values?.[r]?.[c]
     if (v === undefined || v === null || v === '') return undefined
@@ -209,7 +265,6 @@ function parsePeople(values: any[][], formulas: any[][]): any[] {
   }
   const lastRow = (values?.length ?? 0) - 1
   const lastCol = Math.max(0, ...(values ?? []).map(r => r?.length ?? 0)) - 1
-
   let headerRow = -1
   const col: Record<string, number> = {}
   for (let r = 0; r <= Math.min(lastRow, 9); r++) {
@@ -223,6 +278,13 @@ function parsePeople(values: any[][], formulas: any[][]): any[] {
     }
     break
   }
+  return { cell, lastRow, headerRow, col }
+}
+
+// colours[r][c] = background hex of the day cell (null when not fetched)
+// deno-lint-ignore no-explicit-any
+function parsePeople(values: any[][], formulas: any[][], colours?: (string | null)[][]): any[] {
+  const { cell, lastRow, headerRow, col } = findHeader(values, formulas)
   if (headerRow < 0) return []
 
   const at = (r: number, k: string): Cell => (col[k] === undefined ? undefined : cell(r, col[k]))
@@ -230,7 +292,25 @@ function parsePeople(values: any[][], formulas: any[][]): any[] {
   const dayDates = [...dayCols.values()].sort()
   const people = []
   let department = ''
+  let section = 'fulltime'
+  let skipDept = false, stuntPerf = false
   for (let r = headerRow + 1; r <= lastRow; r++) {
+    // Section marker ("DAILY CREW", "VENDOR CREW") in any column up to Name
+    if (!sv(at(r, 'role'))) {
+      let marker: string | null = null
+      for (let c = 0; c <= (col.name ?? 0) && !marker; c++) {
+        const t = sv(cell(r, c))
+        if (t) for (const [re, sec] of SECTION_MARKERS) if (re.test(t)) { marker = sec; break }
+      }
+      if (marker) { section = marker; department = ''; skipDept = false; stuntPerf = false; continue }
+    }
+    const setDept = (d: string) => {
+      department = d
+      skipDept = section === 'fulltime' && SKIP_DEPT_RE.test(d)
+      stuntPerf = section === 'fulltime' && STUNT_PERF_RE.test(d)
+    }
+    const heading = deptHeading(c => sv(cell(r, c)), col.name ?? 0, col.role ?? 0)
+    if (heading) { setDept(heading); continue }
     const name = sv(at(r, 'name'))
     if (!name) continue
     const role = sv(at(r, 'role'))
@@ -238,9 +318,20 @@ function parsePeople(values: any[][], formulas: any[][]): any[] {
     // (agent / contact / shoot-crew flag / dates) — mirrors crewXlsxImport.js
     const hasPersonData = ['email', 'phone', 'agent', 'shootCrew', 'rtwCheck', 'startDate', 'endDate']
       .some(k => { const v = sv(at(r, k)); return v && !/^n\/?a$/i.test(v) })
-    if (!role && !hasPersonData) { department = name; continue }
+    if (!role && !hasPersonData) {
+      setDept(name)
+      continue
+    }
+    if (skipDept) continue
+    const marks: Record<string, Mark> = {}
+    for (const [c, d] of dayCols) {
+      const m = markOf(sv(cell(r, c)), colours?.[r]?.[c] ?? null)
+      if (m) marks[d] = m
+    }
     people.push({
-      name, role, department,
+      name, role, department, row: r,
+      crewClass: section === 'fulltime' && !stuntPerf ? 'fulltime' : 'additional',
+      vendor: section === 'vendor',
       email: sv(at(r, 'email')), phone: sv(at(r, 'phone')), agent: sv(at(r, 'agent')),
       weeklyRate: nv(at(r, 'weeklyRate')),
       sixthOverride: ov(at(r, 'sixthOverride')), seventhOverride: ov(at(r, 'seventhOverride')), otOverride: ov(at(r, 'otOverride')),
@@ -250,11 +341,63 @@ function parsePeople(values: any[][], formulas: any[][]): any[] {
       dealMemoSent: sv(at(r, 'dealMemoSent')), dealMemoExecuted: sv(at(r, 'dealMemoExecuted')),
       payrollForwarded: sv(at(r, 'payrollForwarded')), teamEngine: sv(at(r, 'teamEngine')),
       shootCrew: sv(at(r, 'shootCrew')), rtwCheck: sv(at(r, 'rtwCheck')),
-      bookedDates: [...dayCols].filter(([c]) => { const v = sv(cell(r, c)); return v && !/^n\/?a$/i.test(v) }).map(([, d]) => d),
+      marks,
+      dayDates,
       dayWindow: dayDates.length ? [dayDates[0], dayDates[dayDates.length - 1]] : null,
     })
   }
   return people
+}
+
+const colA1 = (n: number) => { let s2 = ''; n += 1; while (n > 0) { const r2 = (n - 1) % 26; s2 = String.fromCharCode(65 + r2) + s2; n = Math.floor((n - 1) / 26) } return s2 }
+
+// Fetch the sheet: values + formulas, then the day-column block's background
+// colours (only that block — the rest of the grid's formatting isn't needed).
+// deno-lint-ignore no-explicit-any
+async function readSheet(sheetId: string, token: string): Promise<{ values: any[][]; formulas: any[][]; colours: (string | null)[][] }> {
+  const range = 'A1:ZZ3000'
+  const grab = async (render: string) => {
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(range)}?valueRenderOption=${render}&dateTimeRenderOption=SERIAL_NUMBER`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    )
+    if (res.status === 403) throw new Error('Google says access denied — share the sheet with the service account email (Viewer is enough).')
+    if (res.status === 404) throw new Error('Sheet not found — check the saved link.')
+    if (!res.ok) throw new Error(`Sheets API ${res.status}: ${await res.text()}`)
+    return (await res.json()).values ?? []
+  }
+  const [values, formulas] = await Promise.all([grab('UNFORMATTED_VALUE'), grab('FORMULA')])
+  const colours: (string | null)[][] = []
+  const { headerRow } = findHeader(values, formulas)
+  if (headerRow >= 0) {
+    const dayCols = [...dayColumnDates(values, headerRow).keys()]
+    if (dayCols.length) {
+      const c0 = Math.min(...dayCols), c1 = Math.max(...dayCols)
+      const r0 = headerRow + 1, r1 = values.length - 1
+      const a1 = `${colA1(c0)}${r0 + 1}:${colA1(c1)}${r1 + 1}`
+      const res = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?ranges=${encodeURIComponent(a1)}&fields=${encodeURIComponent('sheets.data.rowData.values.effectiveFormat.backgroundColor')}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      )
+      if (res.ok) {
+        const data = await res.json()
+        const rows = data.sheets?.[0]?.data?.[0]?.rowData ?? []
+        // deno-lint-ignore no-explicit-any
+        rows.forEach((row: any, i: number) => {
+          const out: (string | null)[] = []
+          // deno-lint-ignore no-explicit-any
+          ;(row.values ?? []).forEach((v: any, j: number) => {
+            const bg = v?.effectiveFormat?.backgroundColor
+            out[c0 + j] = bg ? '#' + ['red', 'green', 'blue'].map(k => Math.round((bg[k] ?? 0) * 255).toString(16).padStart(2, '0')).join('') : null
+          })
+          colours[r0 + i] = out
+        })
+      } else {
+        console.error('[crew-sheet-sync] colour fetch failed', res.status)
+      }
+    }
+  }
+  return { values, formulas, colours }
 }
 
 // person field → resources column (text/date fields; empty sheet value never overwrites)
@@ -272,6 +415,236 @@ const RATE_NUM_COLS: Array<[string, string]> = [
   ['otOverride', 'ot_rate'], ['boxPw', 'box_pw'], ['carAllowance', 'car_allowance'],
 ]
 
+// ─── One production: sheet → FM ──────────────────────────────────────────────
+// Fields (text/dates/rates): written onto rows flagged sheet_synced, matched by
+// name; empty sheet cells never overwrite app data.
+// Tab (Full-Time / Additional / Vendor): follows the sheet section, for
+// synced and pending rows.
+// New people: auto-added as PENDING rows (amber "Allow sync").
+// Days: each day column's mark → a booking (X booked+catering, O booked
+// without catering, orange → hold). For sheet-linked rows (synced or
+// pending) of every tab, within the sheet's date window. On SYNCED rows the
+// sheet is authoritative: an unmarked day's booking is removed (except
+// Unavailable and per-unit day bookings). On pending rows only days the sync
+// itself created are removed.
+// dryRun → nothing is written; the plan is returned for review.
+// deno-lint-ignore no-explicit-any
+async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: string }, token: string, dryRun: boolean) {
+  const norm = (s: unknown) => String(s ?? '').trim().toLowerCase()
+  const sheetId = extractSheetId(prod.crew_sheet_url ?? '')
+  if (!sheetId) return { production: prod.id, skipped: 'no sheet' }
+
+  const { data: allCrew, error: resErr } = await adminC
+    .from('resources')
+    .select('id, name, sheet_synced, sheet_pending, crew_class, is_vendor_crew, role, department, contact_email, contact_phone, agent, tax_status, hire_start_date, hire_end_date, deal_memo_emailed, deal_memo_drafted, deal_memo_sent, deal_memo_executed, payroll_forwarded, team_engine, shoot_crew, rtw_check, resource_rates(cost_amount, cost_type, sixth_day_rate, seventh_day_rate, ot_rate, box_pw, car_allowance)')
+    .eq('production_id', prod.id).eq('type', 'crew')
+  if (resErr) return { production: prod.id, error: resErr.message }
+  const synced = (allCrew ?? []).filter((r: { sheet_synced: boolean }) => r.sheet_synced)
+  if (!synced.length && !dryRun) return { production: prod.id, skipped: 'no synced rows' }
+
+  const { values, formulas, colours } = await readSheet(sheetId, token)
+  const people = parsePeople(values, formulas, colours)
+
+  // Duplicate names on either side are skipped (never write onto the wrong person)
+  const counts = new Map<string, number>()
+  for (const p of people) counts.set(norm(p.name), (counts.get(norm(p.name)) ?? 0) + 1)
+  const byName = new Map()
+  for (const p of people) if (counts.get(norm(p.name)) === 1) byName.set(norm(p.name), p)
+  const dupSheet = [...counts].filter(([, n]) => n > 1).map(([k]) => people.find(p => norm(p.name) === k)?.name)
+  const crewCount = new Map<string, number>()
+  for (const r of allCrew ?? []) crewCount.set(norm(r.name), (crewCount.get(norm(r.name)) ?? 0) + 1)
+
+  const plan = {
+    production: prod.id,
+    sheetPeople: people.length,
+    fieldUpdates: [] as unknown[], tabChanges: [] as unknown[], added: [] as unknown[],
+    bookings: [] as unknown[], duplicateNamesInSheet: dupSheet,
+    duplicateNamesInFM: [...crewCount].filter(([k, n]) => n > 1 && byName.has(k)).map(([k]) => byName.get(k).name),
+    inFMNotInSheet: (allCrew ?? []).filter((r: { name: string; sheet_synced: boolean }) => !counts.has(norm(r.name))).map((r: { name: string; sheet_synced: boolean; crew_class: string }) => ({ name: r.name, synced: r.sheet_synced, tab: r.crew_class })),
+    errors: [] as unknown[],
+  }
+  // Layout guard: if most sheet-linked people can't be found, the sheet's
+  // layout has changed and this parse can't be trusted. Write nothing.
+  const missing = synced.filter((r: { name: string }) => !counts.has(norm(r.name))).length
+  if (synced.length >= 5 && missing > synced.length * 0.25) {
+    plan.errors.push({ layout: `Only found ${synced.length - missing} of ${synced.length} sheet-linked people. The sheet layout may have changed, so nothing was synced.` })
+    if (!dryRun) { console.error('[crew-sheet-sync] layout guard', prod.id, missing, synced.length); return plan }
+  }
+  const tabOf = (cls: string, vendor: boolean) => cls === 'fulltime' ? 'fulltime' : vendor ? 'vendor' : 'additional'
+
+  // ── Fields + tab on synced rows; tab on pending rows ──
+  for (const r of allCrew ?? []) {
+    if (!r.sheet_synced && !r.sheet_pending) continue
+    if (crewCount.get(norm(r.name)) !== 1) continue
+    const p = byName.get(norm(r.name))
+    if (!p) continue
+    // deno-lint-ignore no-explicit-any
+    const rec: Record<string, any> = {}
+    // deno-lint-ignore no-explicit-any
+    const rrec: Record<string, any> = {}
+    if (r.sheet_synced) {
+      for (const [k, c] of RES_TEXT_COLS) {
+        const v = String(p[k] ?? '').trim()
+        if (v && v !== String((r as Record<string, unknown>)[c] ?? '').trim()) rec[c] = v
+      }
+      for (const [k, c] of RES_DATE_COLS) {
+        const v = p[k]
+        if (v && v !== ((r as Record<string, unknown>)[c] ?? '')) rec[c] = v
+      }
+      // deno-lint-ignore no-explicit-any
+      const rates: any = (r as any).resource_rates ?? {}
+      if (p.weeklyRate != null) {
+        const cur = rates.cost_amount == null || rates.cost_amount === '' ? null : Number(rates.cost_amount)
+        if (cur !== p.weeklyRate) rrec.cost_amount = p.weeklyRate
+        if ((rates.cost_type ?? '') !== 'weekly' && (cur !== p.weeklyRate || rates.cost_type !== 'weekly')) rrec.cost_type = 'weekly'
+      }
+      for (const [k, c] of RATE_NUM_COLS) {
+        const v = p[k]
+        if (v == null) continue
+        const cur = rates[c] == null || rates[c] === '' ? null : Number(rates[c])
+        if (cur !== v) rrec[c] = v
+      }
+    }
+    // Pending rows were filed by the sync itself, so keep their department right
+    else if (p.department && p.department !== (r.department ?? '')) rec.department = p.department
+    const want = tabOf(p.crewClass, p.vendor), have = tabOf(r.crew_class ?? 'additional', !!r.is_vendor_crew)
+    if (want !== have) {
+      rec.crew_class = p.crewClass
+      rec.is_vendor_crew = p.vendor
+      plan.tabChanges.push({ name: r.name, from: have, to: want })
+    }
+    const fieldKeys = Object.keys(rec).filter(k => k !== 'crew_class' && k !== 'is_vendor_crew')
+    if (fieldKeys.length || Object.keys(rrec).length) plan.fieldUpdates.push({ name: r.name, fields: [...fieldKeys.map(k => `${k}: ${(r as Record<string, unknown>)[k] ?? ''} → ${rec[k]}`), ...Object.keys(rrec).map(k => `rate:${k}`)] })
+    if (dryRun) continue
+    if (Object.keys(rec).length) {
+      const { error } = await adminC.from('resources').update(rec).eq('id', r.id)
+      if (error) { plan.errors.push({ name: r.name, error: error.message }); continue }
+    }
+    if (Object.keys(rrec).length) {
+      const { error } = await adminC.from('resource_rates').upsert({ resource_id: r.id, production_id: prod.id, ...rrec }, { onConflict: 'resource_id' })
+      if (error) plan.errors.push({ name: r.name, error: error.message })
+    }
+  }
+
+  // ── New people → pending rows on their sheet tab ──
+  const newIds = new Map<string, string>()
+  let addSeq = 0
+  for (const [key, p] of byName) {
+    if (crewCount.has(key)) continue
+    plan.added.push({ name: p.name, tab: tabOf(p.crewClass, p.vendor), department: p.department })
+    if (dryRun) continue
+    const id = crypto.randomUUID()
+    const { error: insErr } = await adminC.from('resources').insert({
+      id, production_id: prod.id, type: 'crew', crew_class: p.crewClass, is_vendor_crew: p.vendor,
+      sort_order: Date.now() + addSeq++,
+      name: p.name, role: p.role, department: p.department,
+      contact_email: p.email, contact_phone: p.phone, agent: p.agent, tax_status: p.taxStatus,
+      deal_memo_emailed: p.dealMemoEmailed, deal_memo_drafted: p.dealMemoDrafted,
+      deal_memo_sent: p.dealMemoSent, deal_memo_executed: p.dealMemoExecuted,
+      payroll_forwarded: p.payrollForwarded, team_engine: p.teamEngine,
+      shoot_crew: p.shootCrew, rtw_check: p.rtwCheck,
+      hire_start_date: p.startDate || null, hire_end_date: p.endDate || null,
+      sheet_synced: false, sheet_pending: true,
+    })
+    if (insErr) { plan.errors.push({ insert: p.name, error: insErr.message }); continue }
+    newIds.set(key, id)
+    const rrec: Record<string, unknown> = { resource_id: id, production_id: prod.id }
+    if (p.weeklyRate != null) { rrec.cost_amount = p.weeklyRate; rrec.cost_type = 'weekly' }
+    for (const [k, c] of RATE_NUM_COLS) if (p[k] != null) rrec[c] = p[k]
+    if (Object.keys(rrec).length > 2) await adminC.from('resource_rates').insert(rrec)
+  }
+
+  // ── Days ──
+  // deno-lint-ignore no-explicit-any
+  const eligible = new Map<string, { id: string; synced: boolean }>()
+  for (const r of allCrew ?? []) {
+    if (!r.sheet_synced && !r.sheet_pending) continue
+    if (crewCount.get(norm(r.name)) !== 1) continue
+    eligible.set(norm(r.name), { id: r.id, synced: !!r.sheet_synced })
+  }
+  for (const [k, id] of newIds) eligible.set(k, { id, synced: false })
+  // Full-time crew's days are NOT taken from the sheet yet: the sheet is only
+  // marked a few weeks ahead for them, so it can't be trusted as complete.
+  const targets = [...byName].filter(([k, p]) => eligible.has(k) && p.dayWindow && (FULLTIME_DAYS_FROM_SHEET || p.crewClass !== 'fulltime'))
+  if (targets.length) {
+    const [from, to] = targets[0][1].dayWindow
+    const ids = targets.map(([k]) => eligible.get(k)!.id)
+    // deno-lint-ignore no-explicit-any
+    const existing: any[] = []
+    for (let i = 0; i < ids.length; i += 100) {
+      for (let off = 0; ; off += 1000) {
+        const { data: ex, error: exErr } = await adminC.from('resource_bookings')
+          .select('id, resource_id, booking_date, status, day_id, source, catering')
+          .in('resource_id', ids.slice(i, i + 100)).gte('booking_date', from).lte('booking_date', to)
+          .range(off, off + 999)
+        if (exErr) { plan.errors.push({ bookings: exErr.message }); return plan }
+        existing.push(...(ex ?? []))
+        if (!ex || ex.length < 1000) break
+      }
+    }
+    const inserts: Record<string, unknown>[] = []
+    const updates: { id: string; status: string; catering: boolean }[] = []
+    const deletes: string[] = []
+    for (const [k, p] of targets) {
+      const { id: rid, synced } = eligible.get(k)!
+      const marks: Record<string, Mark> = p.marks
+      const readable = new Set<string>(p.dayDates)   // dates the sheet actually has a column for
+      const mine = existing.filter(b => b.resource_id === rid && b.day_id == null)
+      const unitDates = new Set<string>(existing.filter(b => b.resource_id === rid && b.day_id != null).map(b => b.booking_date))
+      const byDate = new Map<string, typeof mine>()
+      for (const b of mine) { const l = byDate.get(b.booking_date) ?? []; l.push(b); byDate.set(b.booking_date, l) }
+      const add: string[] = [], change: string[] = [], remove: string[] = []
+      for (const [d, m] of Object.entries(marks)) {
+        const have = byDate.get(d) ?? []
+        // A per-unit (shoot day) booking already covers this date: leave it be
+        if (!have.length && unitDates.has(d)) continue
+        if (!have.length) {
+          inserts.push({ id: crypto.randomUUID(), resource_id: rid, booking_date: d, day_id: null, status: m.status, catering: m.catering, source: 'sheet' })
+          add.push(`${d}${m.status === 'hold' ? ' (hold)' : ''}${m.catering ? '' : ' (O)'}`)
+          continue
+        }
+        const b = have[0]
+        if (b.status === 'unavailable') continue
+        if (b.status !== m.status || (b.catering !== false) !== m.catering) {
+          updates.push({ id: b.id, status: m.status, catering: m.catering })
+          change.push(`${d}: ${b.status}${b.catering === false ? '/O' : ''} → ${m.status}${m.catering ? '' : '/O'}`)
+        }
+      }
+      for (const b of mine) {
+        if (marks[b.booking_date] || b.status === 'unavailable' || !readable.has(b.booking_date)) continue
+        // Only days this sync created are ever removed, never days painted in the app
+        if (b.source === 'sheet') { deletes.push(b.id); remove.push(b.booking_date) }
+      }
+      if (add.length || change.length || remove.length) {
+        plan.bookings.push({ name: p.name, tab: tabOf(p.crewClass, p.vendor), add: add.length, change: change.length, remove: remove.length,
+          addSample: add.slice(0, 6), changeSample: change.slice(0, 6), removeSample: remove.slice(0, 6) })
+      }
+    }
+    if (!dryRun) {
+      for (let i = 0; i < inserts.length; i += 500) {
+        const { error } = await adminC.from('resource_bookings').insert(inserts.slice(i, i + 500))
+        if (error) { plan.errors.push({ insertBookings: error.message }); break }
+      }
+      // Group updates by target value → few bulk requests
+      const groups = new Map<string, string[]>()
+      for (const u of updates) { const key = `${u.status}|${u.catering}`; const l = groups.get(key) ?? []; l.push(u.id); groups.set(key, l) }
+      for (const [key, gids] of groups) {
+        const [status, cat] = key.split('|')
+        for (let i = 0; i < gids.length; i += 200) {
+          const { error } = await adminC.from('resource_bookings').update({ status, catering: cat === 'true' }).in('id', gids.slice(i, i + 200))
+          if (error) { plan.errors.push({ updateBookings: error.message }); break }
+        }
+      }
+      for (let i = 0; i < deletes.length; i += 200) {
+        const { error } = await adminC.from('resource_bookings').delete().in('id', deletes.slice(i, i + 200))
+        if (error) { plan.errors.push({ deleteBookings: error.message }); break }
+      }
+    }
+    Object.assign(plan, { bookingsAdded: inserts.length, bookingsChanged: updates.length, bookingsRemoved: deletes.length, window: [from, to] })
+  }
+  return plan
+}
+
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
 
@@ -279,208 +652,32 @@ serve(async (req) => {
     const body = await req.json()
 
     // ── Auto-sync sweep (pg_cron, every 2 min) ──────────────────────────────
-    // For every production with a linked sheet, pulls the sheet and applies
-    // changed values to rows flagged sheet_synced (matched by name). New
-    // people are NOT auto-created — they wait for the manual sync's diff
-    // modal — and empty sheet cells never overwrite app data.
     if (body.action === 'auto-sync') {
       const CRON_SECRET = Deno.env.get('CRON_SECRET') ?? ''
       if (!CRON_SECRET || body.secret !== CRON_SECRET) return json({ error: 'Forbidden' }, 403)
-
-      const adminC = createClient(
-        Deno.env.get('SUPABASE_URL')!,
-        Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
-      )
+      // The activity log names this source instead of plain "Automatic".
+      const adminC = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+        { global: { headers: { 'x-fm-source': 'Google Sheet sync' } } })
       const { data: prods, error: prodErr } = await adminC
         .from('production').select('id, crew_sheet_url').not('crew_sheet_url', 'is', null)
+        .eq('crew_sheet_autosync', true)
       if (prodErr) throw prodErr
-
-      const saRaw = Deno.env.get('GOOGLE_SA_KEY') ?? ''
-      const sa = JSON.parse(saRaw)
+      const sa = JSON.parse(Deno.env.get('GOOGLE_SA_KEY') ?? '{}')
       let token: string | null = null
-      const norm = (s: unknown) => String(s ?? '').trim().toLowerCase()
-      const report: Record<string, unknown>[] = []
-
+      const report: unknown[] = []
       for (const prod of prods ?? []) {
-        const sheetId = extractSheetId(prod.crew_sheet_url ?? '')
-        if (!sheetId) continue
-        const { data: allCrew, error: resErr } = await adminC
-          .from('resources')
-          .select('id, name, sheet_synced, sheet_pending, crew_class, role, department, contact_email, contact_phone, agent, tax_status, hire_start_date, hire_end_date, deal_memo_emailed, deal_memo_drafted, deal_memo_sent, deal_memo_executed, payroll_forwarded, team_engine, shoot_crew, rtw_check, resource_rates(cost_amount, cost_type, sixth_day_rate, seventh_day_rate, ot_rate, box_pw, car_allowance)')
-          .eq('production_id', prod.id).eq('type', 'crew')
-        if (resErr) { report.push({ production: prod.id, error: resErr.message }); continue }
-        const synced = (allCrew ?? []).filter(r => r.sheet_synced)
-        if (!synced.length) continue   // auto-sync only runs once a manual sync has linked rows
-
-        token ??= await googleAccessToken(sa.client_email, sa.private_key)
-        const range = 'A1:ZZ3000'
-        const grab = async (render: string) => {
-          const res = await fetch(
-            `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(range)}?valueRenderOption=${render}&dateTimeRenderOption=SERIAL_NUMBER`,
-            { headers: { Authorization: `Bearer ${token}` } },
-          )
-          if (!res.ok) throw new Error(`Sheets ${res.status}`)
-          return (await res.json()).values ?? []
-        }
-        let people
         try {
-          const [vals, forms] = await Promise.all([grab('UNFORMATTED_VALUE'), grab('FORMULA')])
-          people = parsePeople(vals, forms)
+          token ??= await googleAccessToken(sa.client_email, sa.private_key)
+          const plan = await syncProduction(adminC, prod, token, false)
+          // Keep the cron response small
+          // deno-lint-ignore no-explicit-any
+          const p = plan as any
+          report.push({ production: prod.id, skipped: p.skipped, tabChanges: p.tabChanges?.length, added: p.added?.length,
+            fieldUpdates: p.fieldUpdates?.length, bookingsAdded: p.bookingsAdded, bookingsChanged: p.bookingsChanged,
+            bookingsRemoved: p.bookingsRemoved, errors: p.errors?.length ? p.errors : undefined })
         } catch (err) {
           report.push({ production: prod.id, error: String((err as Error)?.message ?? err) })
-          continue
         }
-
-        // Skip duplicate names on both sides (same safety rule as the modal).
-        const counts = new Map<string, number>()
-        for (const p of people) counts.set(norm(p.name), (counts.get(norm(p.name)) ?? 0) + 1)
-        const byName = new Map()
-        for (const p of people) if (counts.get(norm(p.name)) === 1) byName.set(norm(p.name), p)
-
-        let updated = 0
-        for (const r of synced) {
-          const p = byName.get(norm(r.name))
-          if (!p) continue
-          // deno-lint-ignore no-explicit-any
-          const rec: Record<string, any> = {}
-          for (const [k, c] of RES_TEXT_COLS) {
-            const v = String(p[k] ?? '').trim()
-            if (v && v !== String((r as Record<string, unknown>)[c] ?? '').trim()) rec[c] = v
-          }
-          for (const [k, c] of RES_DATE_COLS) {
-            const v = p[k]
-            if (v && v !== ((r as Record<string, unknown>)[c] ?? '')) rec[c] = v
-          }
-          // deno-lint-ignore no-explicit-any
-          const rates: any = (r as any).resource_rates ?? {}
-          const rrec: Record<string, unknown> = {}
-          if (p.weeklyRate != null) {
-            const cur = rates.cost_amount == null || rates.cost_amount === '' ? null : Number(rates.cost_amount)
-            if (cur !== p.weeklyRate) rrec.cost_amount = p.weeklyRate
-            if ((rates.cost_type ?? '') !== 'weekly' && (cur !== p.weeklyRate || rates.cost_type !== 'weekly')) rrec.cost_type = 'weekly'
-          }
-          for (const [k, c] of RATE_NUM_COLS) {
-            const v = p[k]
-            if (v == null) continue
-            const cur = rates[c] == null || rates[c] === '' ? null : Number(rates[c])
-            if (cur !== v) rrec[c] = v
-          }
-          if (Object.keys(rec).length) {
-            const { error } = await adminC.from('resources').update(rec).eq('id', r.id)
-            if (error) { report.push({ resource: r.id, error: error.message }); continue }
-          }
-          if (Object.keys(rrec).length) {
-            const { error } = await adminC.from('resource_rates').upsert(
-              { resource_id: r.id, production_id: prod.id, ...rrec },
-              { onConflict: 'resource_id' },
-            )
-            if (error) { report.push({ resource: r.id, error: error.message }); continue }
-          }
-          if (Object.keys(rec).length || Object.keys(rrec).length) updated++
-        }
-
-        // People in the sheet with no matching crew row at all → auto-add as
-        // PENDING rows (amber "Allow sync" in the tracker; not locked, not yet
-        // sheet-managed until someone allows them).
-        const crewNames = new Set((allCrew ?? []).map(r => norm(r.name)))
-        let added = 0
-        for (const [key, p] of byName) {
-          if (crewNames.has(key)) continue
-          const id = crypto.randomUUID()
-          // deno-lint-ignore no-explicit-any
-          const rec: Record<string, any> = {
-            id, production_id: prod.id, type: 'crew', crew_class: 'additional',
-            sort_order: Date.now() + added,
-            name: p.name, role: p.role, department: p.department,
-            contact_email: p.email, contact_phone: p.phone, agent: p.agent,
-            tax_status: p.taxStatus,
-            deal_memo_emailed: p.dealMemoEmailed, deal_memo_drafted: p.dealMemoDrafted,
-            deal_memo_sent: p.dealMemoSent, deal_memo_executed: p.dealMemoExecuted,
-            payroll_forwarded: p.payrollForwarded, team_engine: p.teamEngine,
-            shoot_crew: p.shootCrew, rtw_check: p.rtwCheck,
-            hire_start_date: p.startDate || null, hire_end_date: p.endDate || null,
-            sheet_synced: false, sheet_pending: true,
-          }
-          const { error: insErr } = await adminC.from('resources').insert(rec)
-          if (insErr) { report.push({ production: prod.id, insert: p.name, error: insErr.message }); continue }
-          const rrec: Record<string, unknown> = { resource_id: id, production_id: prod.id }
-          if (p.weeklyRate != null) { rrec.cost_amount = p.weeklyRate; rrec.cost_type = 'weekly' }
-          for (const [k, c] of RATE_NUM_COLS) if (p[k] != null) rrec[c] = p[k]
-          if (Object.keys(rrec).length > 2) await adminC.from('resource_rates').insert(rrec)
-          added++
-        }
-
-        // ── Booked days: sheet "X" marks → Confirmed bookings (additional crew
-        // that come from the sheet — synced or pending). Fulltime crew fill
-        // their days from hire dates, so they're left alone. Within the
-        // sheet's date window, days the sync itself added are removed when their
-        // X goes; anything painted in the app is never removed.
-        let bookingsAdded = 0, bookingsRemoved = 0
-        try {
-          const { data: crewNow } = await adminC.from('resources')
-            .select('id, name, crew_class, sheet_synced, sheet_pending')
-            .eq('production_id', prod.id).eq('type', 'crew')
-          const eligible = new Map<string, string>()   // normName → resource id
-          const nameCount = new Map<string, number>()
-          for (const r of crewNow ?? []) nameCount.set(norm(r.name), (nameCount.get(norm(r.name)) ?? 0) + 1)
-          for (const r of crewNow ?? []) {
-            if ((r.crew_class ?? 'additional') !== 'additional') continue
-            if (!r.sheet_synced && !r.sheet_pending) continue
-            if (nameCount.get(norm(r.name)) !== 1) continue
-            eligible.set(norm(r.name), r.id)
-          }
-          const targets = [...byName].filter(([k, p]) => eligible.has(k) && p.dayWindow)
-          if (targets.length) {
-            const ids = targets.map(([k]) => eligible.get(k)!)
-            const [from, to] = targets[0][1].dayWindow
-            // deno-lint-ignore no-explicit-any
-            const existing: any[] = []
-            for (let i = 0; i < ids.length; i += 100) {
-              const { data: ex, error: exErr } = await adminC.from('resource_bookings')
-                .select('id, resource_id, booking_date, status, day_id, source')
-                .in('resource_id', ids.slice(i, i + 100)).gte('booking_date', from).lte('booking_date', to)
-              if (exErr) throw exErr
-              existing.push(...(ex ?? []))
-            }
-            const inserts: Record<string, unknown>[] = []
-            const toBooked: string[] = []
-            const deletes: string[] = []
-            for (const [k, p] of targets) {
-              const rid = eligible.get(k)!
-              const want = new Set<string>(p.bookedDates)
-              const mine = existing.filter(b => b.resource_id === rid)
-              const byDate = new Map<string, typeof mine>()
-              for (const b of mine) { const l = byDate.get(b.booking_date) ?? []; l.push(b); byDate.set(b.booking_date, l) }
-              for (const d of want) {
-                const have = byDate.get(d) ?? []
-                if (!have.length) inserts.push({ id: crypto.randomUUID(), resource_id: rid, booking_date: d, day_id: null, status: 'booked', source: 'sheet' })
-                else if (!have.some(b => b.status === 'booked') && have[0].day_id == null && have[0].status !== 'unavailable') toBooked.push(have[0].id)
-              }
-              for (const b of mine) {
-                // Only days this sync created — never days painted in the app
-                if (b.source === 'sheet' && b.day_id == null && !want.has(b.booking_date)) deletes.push(b.id)
-              }
-            }
-            for (let i = 0; i < inserts.length; i += 500) {
-              const { error } = await adminC.from('resource_bookings').insert(inserts.slice(i, i + 500))
-              if (error) throw error
-            }
-            for (let i = 0; i < toBooked.length; i += 200) {
-              const { error } = await adminC.from('resource_bookings').update({ status: 'booked' }).in('id', toBooked.slice(i, i + 200))
-              if (error) throw error
-            }
-            for (let i = 0; i < deletes.length; i += 200) {
-              const { error } = await adminC.from('resource_bookings').delete().in('id', deletes.slice(i, i + 200))
-              if (error) throw error
-            }
-            bookingsAdded = inserts.length + toBooked.length
-            bookingsRemoved = deletes.length
-          }
-        } catch (err) {
-          report.push({ production: prod.id, bookings: 'failed', error: String((err as Error)?.message ?? err) })
-        }
-
-        report.push({ production: prod.id, syncedRows: synced.length, updated, added, bookingsAdded, bookingsRemoved })
       }
       return json({ ok: true, report })
     }
@@ -511,6 +708,24 @@ serve(async (req) => {
     const isAppOwner = callerProfile?.is_owner === true
     if (!isAppOwner && !['owner', 'admin'].includes(membership?.role ?? '')) {
       return json({ error: 'Only production owners/admins can sync the crew sheet.' }, 403)
+    }
+
+    // ── Preview / run-now (owner/admin) ─────────────────────────────────────
+    // 'preview' = dry run: what the sync WOULD change, nothing written.
+    // 'sync-now' = run it for this production straight away.
+    if (body.action === 'preview' || body.action === 'sync-now') {
+      const { data: prodP, error: prodPErr } = await adminClient
+        .from('production').select('id, crew_sheet_url').eq('id', productionId).maybeSingle()
+      if (prodPErr) throw prodPErr
+      if (!prodP?.crew_sheet_url) return json({ error: 'No Google Sheet link saved.' }, 400)
+      const saP = JSON.parse(Deno.env.get('GOOGLE_SA_KEY') ?? '{}')
+      const tokenP = await googleAccessToken(saP.client_email, saP.private_key)
+      const writer = body.action === 'sync-now'
+        ? createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+            { global: { headers: { 'x-fm-source': 'Google Sheet sync' } } })
+        : adminClient
+      const plan = await syncProduction(writer, prodP, tokenP, body.action === 'preview')
+      return json({ ok: true, plan })
     }
 
     // ── Fix-dates write action (owner/admin; used by assisted corrections) ──

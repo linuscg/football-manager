@@ -11838,3 +11838,12 @@ table.sa-table { display: table; width: 100%; }
 .al-sub { padding: 1px 0; }
 .al-empty { color: #9ca3af; padding: 20px 0; font-size: 14px; }
 .al-load-more { margin-top: 12px; }
+
+/* Gantt: working but not catered ("O" in the crew sheet) — hatched */
+.pm-g-cell.pm-g-cell--nocater {
+  position: relative;
+  background-image: repeating-linear-gradient(135deg, transparent 0 3px, rgba(255, 255, 255, 0.75) 3px 5px);
+}
+.pm-g-cell.pm-g-cell--nocater::after {
+  content: 'O'; position: absolute; right: 1px; bottom: 0; font-size: 7px; font-weight: 700; color: #6b7280; line-height: 1;
+}

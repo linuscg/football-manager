@@ -81,6 +81,9 @@ function mapBooking(row) {
     date:       row.booking_date,
     dayId:      row.day_id ?? null,
     status:     row.status ?? 'booked',
+    // false = working but no catering ("O" in the crew sheet); null/true = catered
+    catering:   row.catering !== false,
+    source:     row.source ?? null,
   }
 }
 
@@ -314,7 +317,7 @@ export function useCrewStore() {
       name: type === 'crew' ? 'New Person' : 'New Item',
       department: '', role: '', category: '', notes: '', sortOrder,
       costAmount: '', costType: 'daily', weekType: '5day',
-      contactEmail: '', contactPhone: '', isVendorCrew: false,
+      contactEmail: '', contactPhone: '', isVendorCrew: Boolean(options.isVendorCrew),
       vendor: '', poNumber: '', hireStartDate: '', hireEndDate: '',
       crewClass, level: 5, isHod: false,
       agent: '', taxStatus: '', boxPw: '', carAllowance: '',
@@ -327,6 +330,7 @@ export function useCrewStore() {
         id: newId, production_id: prodId,
         type, name: newRes.name, sort_order: sortOrder,
         crew_class: crewClass, equip_class: equipClass,
+        is_vendor_crew: Boolean(options.isVendorCrew),
       })
     )
     return newId

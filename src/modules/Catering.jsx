@@ -186,10 +186,17 @@ export default function Catering({ store }) {
     if (!day) return []
     const list = []
 
+    // Working-but-not-catered days ("O" in the crew sheet) → not entitled
+    // unless the Backpage lunch override says otherwise.
+    const noCatering = new Set(
+      bookings.filter(b => b.date === day.date && b.catering === false &&
+        (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)).map(b => b.resourceId)
+    )
+
     // 1. Fulltime crew
     for (const m of ftcMembers) {
       const rec      = getRecord(day.id, m.id)
-      const entitled = getMemberOverride(day.id, m.id)?.lunch ?? true
+      const entitled = getMemberOverride(day.id, m.id)?.lunch ?? !noCatering.has(m.id)
       list.push({
         key:         `ft-${m.id}`,
         id:          m.id,
@@ -216,7 +223,7 @@ export default function Catering({ store }) {
       if (!resource) continue
       if (list.some(p => p.id === resource.id)) continue
       const rec      = getRecord(day.id, resource.id)
-      const entitled = getMemberOverride(day.id, resource.id)?.lunch ?? true
+      const entitled = getMemberOverride(day.id, resource.id)?.lunch ?? (booking.catering !== false)
       list.push({
         key:         `add-${resource.id}`,
         id:          resource.id,
@@ -335,12 +342,15 @@ export default function Catering({ store }) {
   const cateringEstimate = useMemo(() => {
     if (!day) return null
     const ftIds   = new Set(ftcMembers.map(m => m.id))
-    const ftCount = ftcMembers.filter(m => !getMemberOverride(day.id, m.id)?.exclude).length
+    const onDay   = b => b.date === day.date && (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)
+    const noCatering = new Set(bookings.filter(b => onDay(b) && b.catering === false).map(b => b.resourceId))
+    const ftCount = ftcMembers.filter(m => !getMemberOverride(day.id, m.id)?.exclude && !noCatering.has(m.id)).length
     const addCount = new Set(
       bookings
         .filter(b =>
           b.date === day.date &&
           (b.status === 'booked' || b.status === 'hold') &&
+          b.catering !== false &&
           (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)
         )
         .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional')?.id)

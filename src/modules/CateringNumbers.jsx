@@ -60,10 +60,16 @@ export default function CateringNumbers({ store }) {
   // Per-day counts
   const rows = useMemo(() => allDays.map(day => {
 
-    // 1. Fulltime crew — minus those excluded on this day
+    // Working-but-not-catered days ("O" in the crew sheet)
+    const noCatering = new Set(
+      bookings.filter(b => b.date === day.date && b.catering === false &&
+        (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)).map(b => b.resourceId)
+    )
+
+    // 1. Fulltime crew — minus those excluded or not catered on this day
     const ftCount = ftcMembers.filter(m => {
       const ov = getMemberOverride(day.id, m.id)
-      return !ov?.exclude
+      return !ov?.exclude && !noCatering.has(m.id)
     }).length
 
     // 2. Additional crew — active bookings on this day, not already fulltime
@@ -73,6 +79,7 @@ export default function CateringNumbers({ store }) {
         .filter(b =>
           b.date === day.date &&
           (b.status === 'booked' || b.status === 'hold') &&
+          b.catering !== false &&
           (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)
         )
         .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional')?.id)
