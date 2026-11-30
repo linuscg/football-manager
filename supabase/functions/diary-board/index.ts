@@ -78,6 +78,74 @@ const pick = (titles: string[], ...res: RegExp[]) => {
   return null
 }
 
+const norm = (v: unknown) => String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ')
+
+// Accommodation log → stays, or null when the headings can't be found.
+function parseAccomLog(rows: string[][]) {
+  const isIn = (h: string) => /^check[\s-]*in\b/.test(h)
+  const isOut = (h: string) => /^check[\s-]*out\b/.test(h)
+  const hr = rows.slice(0, 15).findIndex(r => {
+    const h = r.map(norm)
+    return h.some(isIn) && h.some(isOut) && h.some(x => /^(guest )?name$/.test(x))
+  })
+  if (hr < 0) return null
+  const h = rows[hr].map(norm)
+  const col = (re: RegExp) => h.findIndex(x => re.test(x))
+  const cName = col(/^(guest )?name$/), cRole = col(/^(job )?(title|role)$/), cPlace = col(/^(hotel|accommodation|property)/)
+  const cIn = h.findIndex(isIn), cOut = h.findIndex(isOut)
+  const at = (r: string[], c: number) => (c < 0 ? '' : String(r[c] ?? '').trim())
+  return rows.slice(hr + 1)
+    .filter(r => at(r, cName) && (at(r, cIn) || at(r, cOut)))
+    .map(r => ({ name: at(r, cName), role: at(r, cRole), place: at(r, cPlace), checkIn: at(r, cIn), checkOut: at(r, cOut) }))
+}
+
+// Travel log → people with an outbound and return leg, or null when the
+// headings can't be found. Only listed fields leave the server: booking refs,
+// seats and transfer notes are dropped.
+function parseTravelLog(rows: string[][]) {
+  // "FLIGHT/TRAIN COST" is also a heading (on the row above), so match the
+  // number column specifically, on the row that also has DATE OF TRAVEL.
+  const isLegStart = (x: string) => /^flight\s*\/\s*train(\s*(#|no\.?|num|number))?$/.test(x)
+  const hr = rows.slice(0, 15).findIndex(r => {
+    const x = r.map(norm)
+    return x.some(isLegStart) && x.some(v => /^date of travel/.test(v))
+  })
+  if (hr < 0) return null
+  const h = rows[hr].map(norm)
+  const starts = h.map((x, i) => (isLegStart(x) ? i : -1)).filter(i => i >= 0)
+  // PASSENGER / JOB ROLE sit on the row above the leg headings
+  const colOf = (re: RegExp) => {
+    for (let r = hr; r >= 0; r--) { const c = (rows[r] ?? []).findIndex(x => re.test(norm(x))); if (c >= 0) return c }
+    return -1
+  }
+  const cName = colOf(/^(passenger|name)/), cRole = colOf(/^job (role|title)/)
+  if (cName < 0) return null
+  const legCols = (from: number, to: number) => {
+    const find = (re: RegExp, after = from, before = to) => {
+      for (let c = after; c < before; c++) if (re.test(h[c] ?? '')) return c
+      return -1
+    }
+    const f = find(/^from$/), t = find(/^to$/)
+    if (f < 0 || t < 0) return null
+    const date = find(/^date of travel/)
+    if (date < 0) return null
+    return {
+      number: from, carrier: find(/^(airline|carrier|operator)/), cls: find(/^class$/), date,
+      fromCode: f, fromCity: find(/^city$/, f, t), fromTerminal: find(/^terminal$/, f, t), depart: find(/^at$/, f, t),
+      toCode: t, toCity: find(/^city$/, t), toTerminal: find(/^terminal$/, t), arrive: find(/^at$/, t),
+      arriveDate: find(/^arrival date/, t),
+    } as Record<string, number>
+  }
+  const outCols = legCols(starts[0], starts[1] ?? h.length)
+  const retCols = starts[1] != null ? legCols(starts[1], starts[2] ?? h.length) : null
+  if (!outCols || (starts[1] != null && !retCols)) return null
+  const leg = (r: string[], cols: Record<string, number> | null) =>
+    Object.fromEntries(Object.entries(cols ?? {}).map(([k, c]) => [k, c < 0 ? '' : r[c] ?? '']))
+  return rows.slice(hr + 1)
+    .filter(r => String(r[cName] ?? '').trim())
+    .map(r => ({ name: String(r[cName]).trim(), role: cRole < 0 ? '' : r[cRole] ?? '', out: leg(r, outCols), ret: leg(r, retCols) }))
+}
+
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
   try {
@@ -158,25 +226,17 @@ serve(async (req) => {
         const titles = await sheetTitles(travelId, token, 'travel', sa.client_email)
         const travelTab = pick(titles, /travel log/i)
         const accomTab = pick(titles, /accom.*log/i, /accom/i)
+        // Columns are found by heading, never by position: the sheet gets
+        // columns inserted, and a fixed index then silently shows wrong dates.
         if (travelTab) {
-          const rows = await values(travelId, token, `${q(travelTab)}!A4:AM500`)
-          // Outbound D–V (3–21), return W–AM (22–38). Booking refs (5, 24),
-          // seats (6, 25) and transfer notes are dropped.
-          const leg = (r: string[], o: number) => ({
-            number: r[o] ?? '', carrier: r[o + 1] ?? '', cls: r[o + 4] ?? '', date: r[o + 5] ?? '',
-            fromCode: r[o + 7] ?? '', fromCity: r[o + 8] ?? '', fromTerminal: r[o + 9] ?? '', depart: r[o + 10] ?? '',
-            toCode: r[o + 12] ?? '', toCity: r[o + 13] ?? '', toTerminal: r[o + 14] ?? '', arrive: r[o + 15] ?? '',
-            arriveDate: r[o + 16] ?? '',
-          })
-          out.travel = rows
-            .filter(r => String(r[1] ?? '').trim())
-            .map(r => ({ name: String(r[1]).trim(), role: r[2] ?? '', out: leg(r, 3), ret: leg(r, 22) }))
+          const travel = parseTravelLog(await values(travelId, token, `${q(travelTab)}!A1:BD500`))
+          if (travel) out.travel = travel
+          else errors.push(`Couldn't find the expected headings on the "${travelTab}" tab (FLIGHT/TRAIN #, DATE OF TRAVEL, FROM, TO).`)
         }
         if (accomTab) {
-          const rows = await values(travelId, token, `${q(accomTab)}!A1:H800`)
-          out.accom = rows
-            .filter(r => String(r[2] ?? '').trim() && (r[6] || r[7]))
-            .map(r => ({ name: String(r[2]).trim(), role: r[1] ?? '', place: r[3] ?? '', checkIn: r[6] ?? '', checkOut: r[7] ?? '' }))
+          const accom = parseAccomLog(await values(travelId, token, `${q(accomTab)}!A1:Z800`))
+          if (accom) out.accom = accom
+          else errors.push(`Couldn't find the NAME / CHECK IN / CHECK OUT headings on the "${accomTab}" tab.`)
         }
       } catch (e) { errors.push(String((e as Error).message)) }
     }
