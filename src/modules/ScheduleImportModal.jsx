@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect } from 'react'
 import { supabase } from '../lib/supabase'
 import { reconcileSchedule } from '../lib/reconcileSchedule'
+import { extractPdfItems } from '../lib/breakdownImport'
+import { parseOneLineItems } from '../lib/oneLineImport'
 
 // Status badge for days / scenes.
 function StatusBadge({ status }) {
@@ -46,6 +48,7 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
   const [dropSceneKey, setDropSceneKey] = useState(null)  // scene row being targeted for insertion
   const dragRef = useRef(null)                    // { sceneKey, sourceDayKey }
   const [fileName, setFileName] = useState('')
+  const [readExactly, setReadExactly] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [showUnmatched, setShowUnmatched] = useState(false)
   const [delDays, setDelDays]     = useState(() => new Set())  // day ids opted in for deletion
@@ -94,6 +97,23 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
     const reader = new FileReader()
     reader.onload = async () => {
       try {
+        // Movie Magic one-line schedules are read exactly from the PDF's text
+        // (no AI). Anything else falls through to the AI parser below.
+        let exact = null
+        try { exact = parseOneLineItems(await extractPdfItems(file)) } catch (e) { console.warn('[schedule import] exact read failed', e) }
+        if (exact) {
+          stopCreep()
+          setStageIdx(2)
+          setProgress(85)
+          const p = reconcileSchedule(exact, existing)
+          setReadExactly(true)
+          setPlan(p)
+          setPreview(p.preview.map(d => ({ ...d, scenes: d.scenes.map(sc => ({ ...sc })) })))
+          setProgress(100)
+          setPhase('preview')
+          return
+        }
+        setReadExactly(false)
         const b64 = reader.result.split(',')[1]
         // Stage 2 — AI analysis (the long one; creep toward 75%).
         stopCreep()
@@ -410,8 +430,10 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
               <div className="sched-import-summary">
                 <span><strong>{s.newDays}</strong> new days</span>
                 <span><strong>{s.changedDays}</strong> changed days</span>
+                <span><strong>{s.parsedScenes}</strong> scenes read</span>
                 <span><strong>{s.newScenes}</strong> new scenes</span>
-                <span><strong>{s.changedScenes}</strong> changed scenes</span>
+                <span><strong>{s.movedScenes}</strong> moved day</span>
+                <span><strong>{s.changedScenes - s.movedScenes}</strong> changed</span>
                 <span><strong>{s.newCast}</strong> new cast</span>
                 {s.changedCast > 0 && <span><strong>{s.changedCast}</strong> changed cast</span>}
                 {s.newSAs > 0 && <span><strong>{s.newSAs}</strong> new SAs</span>}
@@ -419,8 +441,19 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
               </div>
 
               <div className="sched-import-tip">
-                Tip: drag a scene onto another day to move it, or onto another scene to reorder it within a day.
+                {readExactly
+                  ? <><strong>Read exactly from the PDF</strong> (Movie Magic one-line schedule — no AI, every strip accounted for). </>
+                  : <><strong>Read by AI</strong> — check the scene count and a few days against the PDF. </>}
+                A scene that changed day is moved with everything attached to it
+                (breakdown items, SAs, notes), not added twice. Tip: drag a scene onto another day to move it, or onto another scene to reorder it within a day.
               </div>
+              {(plan.droppedSections?.length ?? 0) > 0 && (
+                <div className="sched-import-warn">
+                  <strong>A section after the last shoot day was read as text, not scenes, and has been left out:</strong>
+                  <div className="sched-import-warn-text">{plan.droppedSections.join(' ').slice(0, 220)}…</div>
+                  Those scenes stay as they are in your schedule. Cancel and upload again if they should have been read.
+                </div>
+              )}
 
               {(plan.castPreview?.length ?? 0) > 0 && (
                 <div className="sched-import-cast">
@@ -463,6 +496,10 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
                       </span>
                       {d.date && <span className="sched-import-day-meta">{d.date}</span>}
                       {d.location && <span className="sched-import-day-meta">{d.location}</span>}
+                      {(d.callTime || d.wrapTime) && (
+                        <span className="sched-import-day-meta">{d.callTime && `call ${d.callTime}`}{d.callTime && d.wrapTime ? ' – ' : ''}{d.wrapTime && `wrap ${d.wrapTime}`}</span>
+                      )}
+                      {d.dayChanges?.length > 0 && <span className="sched-import-scene-changes">{d.dayChanges.join(', ')}</span>}
                       {d.dayCategory && d.dayCategory !== 'main' && (
                         <span className="sched-import-day-cat">{d.dayCategory}</span>
                       )}
@@ -519,7 +556,13 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
                   {showUnmatched && (
                     <div className="sched-import-unmatched-body">
                       <div className="sched-import-unmatched-note">
-                        These exist in your schedule but weren&rsquo;t found in the PDF. Tick to remove them.
+                        These are in your schedule but not in the PDF. Tick the ones to remove. Removed scenes go to
+                        &ldquo;Deleted scenes&rdquo; at the bottom of the Schedule with everything attached to them, and can be restored from there.
+                        {' '}
+                        <button className="sched-import-link" onClick={() => {
+                          const all = plan.scenesUnmatched.every(sc => delScenes.has(sc.id))
+                          setDelScenes(all ? new Set() : new Set(plan.scenesUnmatched.map(sc => sc.id)))
+                        }}>{plan.scenesUnmatched.every(sc => delScenes.has(sc.id)) ? 'Untick all scenes' : 'Tick all scenes'}</button>
                       </div>
                       {plan.daysUnmatched.map(d => (
                         <label key={d.id} className="sched-import-unmatched-row">
@@ -528,7 +571,7 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
                             checked={delDays.has(d.id)}
                             onChange={() => toggleDelDay(d.id)}
                           />
-                          <span>Day &mdash; {d.label}</span>
+                          <span>Day &mdash; {d.label}{d.sceneCount ? ` (${d.sceneCount} scene${d.sceneCount === 1 ? '' : 's'} → Deleted scenes)` : ''}</span>
                         </label>
                       ))}
                       {plan.scenesUnmatched.map(sc => (
@@ -538,7 +581,7 @@ export default function ScheduleImportModal({ existing, onClose, onApply }) {
                             checked={delScenes.has(sc.id)}
                             onChange={() => toggleDelScene(sc.id)}
                           />
-                          <span>Scene {sc.sceneNumber || '—'} on {sc.dayLabel}</span>
+                          <span>Scene {sc.sceneNumber || '—'} on {sc.dayLabel}{sc.setName ? ` — ${sc.setName}` : ''}</span>
                         </label>
                       ))}
                     </div>

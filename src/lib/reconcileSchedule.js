@@ -104,546 +104,358 @@ function mergeDuplicateDays(days) {
   return out
 }
 
+// ── Scene matching helpers ───────────────────────────────────────────────────
+// "12 pt 1 of 2", "88 pt1", "27/28pt", "49 cont" → base "12" / "88" / "27/28" / "49"
+export const baseSceneNum = n => String(n ?? '').trim().replace(/\s*(pt|cont)\b.*$|\s*pt\d.*$/i, '').trim().toUpperCase()
+const normText = s => String(s ?? '').toUpperCase().replace(/[^A-Z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
+// 0–100: how alike two set names are
+function setScore(a, b) {
+  const A = normText(a), B = normText(b)
+  if (!A || !B) return 0
+  if (A === B) return 100
+  if (A.includes(B) || B.includes(A)) return 60
+  const ta = new Set(A.split(' ')), tb = B.split(' ')
+  return Math.min(50, tb.filter(t => ta.has(t)).length * 10)
+}
+const hhmm = t => { const m = String(t ?? '').match(/(\d{1,2})[:.](\d{2})/); return m ? `${m[1].padStart(2, '0')}:${m[2]}` : '' }
+
 export function reconcileSchedule(parsed, existing) {
   const existingDays = existing.shootDays ?? []
   const existingCast = existing.castMembers ?? []
 
-  // Pre-process: merge duplicate day numbers and scrub notes.
-  parsed = {
-    ...parsed,
-    days: mergeDuplicateDays(parsed.days).map(d => ({ ...d, notes: cleanNotes(d.notes) })),
+  // ── Pre-process the parsed days ─────────────────────────────────────────────
+  let pDays = mergeDuplicateDays(parsed.days).map(d => ({ ...d, notes: cleanNotes(d.notes) }))
+  // Weekend rest days mean nothing.
+  pDays = pDays.filter(d => {
+    if (d.type !== 'rest' || !d.date) return true
+    const dow = new Date(d.date + 'T00:00:00').getDay()
+    return dow !== 0 && dow !== 6
+  })
+  // A "main" day with no day number that either has no date or shares one with
+  // a numbered day is the parser mis-filing the post-shoot section (photos,
+  // content shoots, other units). Its scenes belong on Unscheduled; with no
+  // scenes there is nothing to place, and it must never become a new day.
+  const numberedDates = new Set(pDays.filter(d => d.type === 'main' && d.dayNumber != null && d.date).map(d => d.date))
+  const droppedSections = []
+  pDays = pDays.flatMap(d => {
+    if (d.type !== 'main' || d.dayNumber != null) return [d]
+    if (d.date && !numberedDates.has(d.date)) return [d]
+    if (!(d.scenes ?? []).length) { if (d.notes) droppedSections.push(d.notes); return [] }
+    return [{ ...d, type: 'unscheduled', date: '', location: '' }]
+  })
+  // Only ever one Unscheduled bucket.
+  const unschedParsed = pDays.filter(d => d.type === 'unscheduled')
+  if (unschedParsed.length > 1) {
+    const first = unschedParsed[0]
+    first.scenes = unschedParsed.flatMap(d => d.scenes ?? [])
+    first.notes = unschedParsed.map(d => d.notes).filter(Boolean).join('\n')
+    pDays = pDays.filter(d => d.type !== 'unscheduled' || d === first)
   }
 
   // Commit lists
-  const castToInsert    = []
-  const castToUpdate    = []
-  const daysToInsert    = []
-  const daysToUpdate    = []
-  const scenesToInsert  = []
-  const scenesToUpdate  = []
-  const extrasToInsert  = []
-  const extrasToUpdate  = []
-  const dayIdsToDelete  = []   // default empty — UI opts in
-  const sceneIdsToDelete = []  // default empty — UI opts in
+  const castToInsert = [], castToUpdate = []
+  const daysToInsert = [], daysToUpdate = []
+  const scenesToInsert = [], scenesToUpdate = []
+  const extrasToInsert = [], extrasToUpdate = []
+  const saMoves = []
+  const dayIdsToDelete = [], sceneIdsToDelete = []   // UI opts in
+  const daysUnmatched = [], scenesUnmatched = [], preview = []
 
-  // Preview-only
-  const daysUnmatched   = []
-  const scenesUnmatched = []
-  const preview         = []
-
-  // ── Cast reconciliation ─────────────────────────────────────────────────────
-  // castNumberToId: cast number string → cast member id (existing or new).
+  // ── Cast ────────────────────────────────────────────────────────────────────
   const castNumberToId = {}
-  for (const c of existingCast) {
-    if (c.castNumber != null) castNumberToId[String(c.castNumber)] = c.id
-  }
-
+  for (const c of existingCast) if (c.castNumber != null) castNumberToId[String(c.castNumber)] = c.id
   let newCastCount = 0
-  ;(parsed.cast ?? []).forEach((pc, i) => {
+  ;(parsed.cast ?? []).forEach(pc => {
     const numKey = String(pc.number ?? '').trim()
     if (!numKey) return
     const match = existingCast.find(c => String(c.castNumber ?? '') === numKey)
-    // Split a trailing parenthetical note off the parsed character name,
-    // e.g. "SAM (Knock 2nd Cast / Hungarian)" → name "SAM", notes "Knock 2nd Cast / Hungarian".
+    // "SAM (Knock 2nd Cast)" → name "SAM", notes "Knock 2nd Cast"
     const rawName = (pc.character ?? '').trim()
     const m = rawName.match(/^(.*?)\s*\(([^)]*)\)\s*$/)
-    const name  = m ? m[1].trim() : rawName
+    const name = m ? m[1].trim() : rawName
     const notes = m ? m[2].trim() : ''
     if (match) {
-      // Found — keep the existing mapping. Detect a name/notes change so the
-      // user can rename on re-import (role and sortOrder are never touched).
       castNumberToId[numKey] = match.id
       if (name !== (match.name ?? '') || notes !== (match.notes ?? '')) {
         castToUpdate.push({ id: match.id, name, notes, castNumber: numKey })
       }
       return
     }
-    // New cast member.
     const id = crypto.randomUUID()
-    castToInsert.push({
-      id,
-      name,
-      role:       '',
-      notes,
-      castNumber: numKey,
-      sortOrder:  existingCast.length + newCastCount,
-    })
+    castToInsert.push({ id, name, role: '', notes, castNumber: numKey, sortOrder: existingCast.length + newCastCount })
     castNumberToId[numKey] = id
     newCastCount++
   })
-
-  // Placeholder factory for scene cast numbers that match no cast member
-  // (e.g. the PDF has no cast legend and Project Setup is empty).
   let placeholderCount = 0
   function createPlaceholderCast(numKey) {
     const id = crypto.randomUUID()
-    castToInsert.push({
-      id, name: '', role: '', notes: '', castNumber: numKey,
-      sortOrder: existingCast.length + newCastCount + placeholderCount,
-    })
+    castToInsert.push({ id, name: '', role: '', notes: '', castNumber: numKey, sortOrder: existingCast.length + newCastCount + placeholderCount })
     castNumberToId[numKey] = id
     placeholderCount++
   }
 
-  // ── Day matching helpers ─────────────────────────────────────────────────────
-  // Existing main days indexed for matching, and a set tracking which existing
-  // days got matched (so we can flag the leftovers).
+  // ── 1. Match days ───────────────────────────────────────────────────────────
   const existingMainDays = existingDays.filter(d => d.dayCategory === 'main')
   const matchedExistingIds = new Set()
-
-  // Global scene index (unique scene numbers only): lets a re-import recognise
-  // a scene that MOVED to a different day — it becomes an update (day change)
-  // instead of insert-here + orphan-there, and its SA rows move with it.
-  const globalSceneByNum = new Map()   // num → { scene, day } | null (null = duplicated)
-  for (const d of existingDays) {
-    for (const sc of d.scenes ?? []) {
-      const num = String(sc.sceneNumber ?? '').trim()
-      if (!num) continue
-      globalSceneByNum.set(num, globalSceneByNum.has(num) ? null : { scene: sc, day: d })
-    }
-  }
-  const movedSceneIds = new Set()
-  const saMoves = []   // { sceneNumber, fromDayId, toDayId } — SA rows to re-home
-
-  // A cross-day scene move: emit the update (with the new dayId), queue the
-  // SA-row move, and reconcile the SA headcount against the OLD day's rows.
-  function emitSceneMove(global, ps, toDayId, resolvedCast) {
-    const numKey = String(ps.sceneNumber ?? '').trim()
-    movedSceneIds.add(global.scene.id)
-    scenesToUpdate.push({
-      id: global.scene.id,
-      dayId: toDayId,
-      sceneNumber: numKey,
-      intExt: ps.intExt ?? 'INT',
-      location: ps.setName ?? '',
-      dayNight: ps.dayNight ?? 'DAY',
-      description: buildSceneDescription(ps),
-      pages: ps.pages ?? '',
-      storyDay: ps.storyDay ?? '',
-      castMemberIds: resolvedCast,
-    })
-    saMoves.push({ sceneNumber: numKey, fromDayId: global.day.id, toDayId })
-    // SA count: update the old day's importer-managed (blank-name) row if its
-    // total changed; it travels to the new day via saMoves. No new insert.
-    const saNum = parseInt(ps.saCount, 10)
-    const oldRows = global.day.extras?.extras ?? []
-    const managed = oldRows.find(e => String(e.scene ?? '') === numKey && !String(e.saName ?? '').trim())
-    if (!isNaN(saNum) && saNum > 0) {
-      if (managed) {
-        if (managed.totalNumber !== saNum) { extrasToUpdate.push({ id: managed.id, totalNumber: saNum }); summaryChangedSAs++ }
-      } else if (!oldRows.some(e => String(e.scene ?? '') === numKey)) {
-        extrasToInsert.push({
-          id: crypto.randomUUID(), dayId: toDayId, sceneId: global.scene.id,
-          scene: numKey, saName: '', totalNumber: saNum, sortOrder: 0,
-        })
-        summaryNewSAs++
-      }
-    }
-  }
-
-  // Compute the append baseline for new sort orders / day numbers.
-  let nextSortOrder = existingDays.length
-    ? Math.max(...existingDays.map(d => d.sortOrder ?? 0)) + 1
-    : 0
-  const existingMainShooting = existingMainDays.filter(d => !d.isNonShootDay)
-  let nextMainDayNumber = existingMainShooting.length
-    ? Math.max(...existingMainShooting.map(d => d.dayNumber ?? 0)) + 1
-    : 1
-
-  function findExistingMainMatch(pDay) {
-    // Primary: match by day number.
+  function findMainMatch(pDay) {
     if (pDay.dayNumber != null) {
-      const byNum = existingMainDays.find(
-        d => !matchedExistingIds.has(d.id) && d.dayNumber === pDay.dayNumber
-      )
+      const byNum = existingMainDays.find(d => !matchedExistingIds.has(d.id) && d.dayNumber === pDay.dayNumber)
       if (byNum) return byNum
     }
-    // Fallback: match by date.
     if (pDay.date) {
-      const byDate = existingMainDays.find(
-        d => !matchedExistingIds.has(d.id) && d.date === pDay.date
-      )
+      const byDate = existingMainDays.find(d => !matchedExistingIds.has(d.id) && d.date === pDay.date)
       if (byDate) return byDate
     }
     return null
   }
-
-  // Non-main days (prep / splinter / unscheduled) usually have no day number and
-  // often no date in the PDF, so we match them to an existing day of the SAME
-  // category by SCENE-NUMBER overlap. This lets a re-import recognise, e.g., a
-  // pre-shoot day the user has since dated — keeping that date and just updating
-  // its scenes — instead of creating a duplicate.
-  function findExistingNonMainMatch(pDay, dayCategory) {
-    const pNums = new Set(
-      (pDay.scenes ?? []).map(s => String(s.sceneNumber ?? '').trim()).filter(Boolean)
-    )
+  // Prep / splinter days carry no number: match by scene-number overlap.
+  function findNonMainMatch(pDay, dayCategory) {
+    const candidates = existingDays.filter(d => d.dayCategory === dayCategory && !matchedExistingIds.has(d.id))
+    if (dayCategory === 'unscheduled') return candidates[0] ?? null   // one bucket
+    const pNums = new Set((pDay.scenes ?? []).map(sc => String(sc.sceneNumber ?? '').trim()).filter(Boolean))
     if (!pNums.size) return null
-    const candidates = existingDays.filter(
-      d => d.dayCategory === dayCategory && !matchedExistingIds.has(d.id)
-    )
     let best = null, bestScore = 0
     for (const d of candidates) {
-      const eNums = new Set(
-        (d.scenes ?? []).map(s => String(s.sceneNumber ?? '').trim()).filter(Boolean)
-      )
+      const eNums = new Set((d.scenes ?? []).map(sc => String(sc.sceneNumber ?? '').trim()).filter(Boolean))
       if (!eNums.size) continue
       let overlap = 0
       for (const n of pNums) if (eNums.has(n)) overlap++
-      const union = new Set([...pNums, ...eNums]).size
-      const score = union ? overlap / union : 0   // Jaccard similarity
+      const score = overlap / new Set([...pNums, ...eNums]).size
       if (score > bestScore) { bestScore = score; best = d }
     }
-    // Require a solid overlap to avoid false matches.
     return bestScore >= 0.5 ? best : null
   }
 
-  // Reconcile the importer-managed Supporting-Artist (SA) row for a scene.
-  // The importer only owns the row with a BLANK saName for a given scene/day;
-  // user-added named SA groups (non-blank saName) are never touched.
-  //   • existingDay: the matched store day, or null for a brand-new day.
-  //   • new SA  → push to extrasToInsert (blank saName, totalNumber = saCount)
-  //   • changed → push to extrasToUpdate when the blank-name row's total differs
-  //   • equal   → nothing
-  // Dedup: if a blank-name row already exists for this scene we never insert a
-  // second one, so repeat imports don't pile up rows.
-  function reconcileSaRow(dayId, ps, existingDay, sceneId = null) {
+  let nextSortOrder = existingDays.length ? Math.max(...existingDays.map(d => d.sortOrder ?? 0)) + 1 : 0
+  const existingMainShooting = existingMainDays.filter(d => !d.isNonShootDay)
+  let nextMainDayNumber = existingMainShooting.length ? Math.max(...existingMainShooting.map(d => d.dayNumber ?? 0)) + 1 : 1
+
+  const slots = pDays.map(pDay => {
+    const cat = dayTypeToCategory(pDay.type)
+    const matched = cat.dayCategory === 'main' ? findMainMatch(pDay) : findNonMainMatch(pDay, cat.dayCategory)
+    if (matched) matchedExistingIds.add(matched.id)
+    return { pDay, ...cat, matched, dayId: matched ? matched.id : crypto.randomUUID() }
+  })
+
+  // ── 2. Match scenes across the WHOLE schedule ───────────────────────────────
+  // A scene that changed day is a move, not "new here + left behind there".
+  // Split scenes share a number ("36 pt" on five days), so same-number strips
+  // are paired by where they sit and how alike their set / description are.
+  // A strip that was renumbered ("18" → "18 pt", "89 pt" → "89 pt2") is paired
+  // on its base number when the set clearly matches.
+  const eAll = []
+  for (const d of existingDays) for (const sc of d.scenes ?? []) eAll.push({ scene: sc, day: d })
+  const pAll = []
+  slots.forEach((slot, si) => (slot.pDay.scenes ?? []).forEach((ps, idx) => pAll.push({ ps, si, idx, num: String(ps.sceneNumber ?? '').trim() })))
+  const pairScore = (p, e) =>
+    setScore(e.scene.location, p.ps.setName)
+    + (e.day.id === slots[p.si].dayId ? 40 : 0)
+    + (normText(e.scene.description).replace(/^\([^)]*\)\s*/, '') === normText(p.ps.description) && normText(p.ps.description) ? 30 : 0)
+    + ((e.scene.intExt ?? 'INT') === (p.ps.intExt ?? 'INT') ? 5 : 0)
+    + (e.day.dayCategory === 'unscheduled' ? 0 : 1)
+  const pairOf = new Map()   // pAll entry → eAll entry
+  const usedE = new Set()
+  function pairUp(pList, eList, minScore = -1) {
+    const pairs = []
+    for (const p of pList) for (const e of eList) { const sc = pairScore(p, e); if (sc >= minScore) pairs.push({ p, e, sc }) }
+    pairs.sort((a, b) => b.sc - a.sc)
+    for (const { p, e } of pairs) {
+      if (pairOf.has(p) || usedE.has(e.scene.id)) continue
+      pairOf.set(p, e); usedE.add(e.scene.id)
+    }
+  }
+  // 2a. exact scene number
+  const pByNum = new Map(), eByNum = new Map()
+  for (const p of pAll) if (p.num) { if (!pByNum.has(p.num)) pByNum.set(p.num, []); pByNum.get(p.num).push(p) }
+  for (const e of eAll) { const n = String(e.scene.sceneNumber ?? '').trim(); if (n) { if (!eByNum.has(n)) eByNum.set(n, []); eByNum.get(n).push(e) } }
+  for (const [num, pList] of pByNum) if (eByNum.has(num)) pairUp(pList, eByNum.get(num))
+  // 2b. renumbered: same base number + clearly the same set
+  const pByBase = new Map()
+  for (const p of pAll) {
+    if (pairOf.has(p) || !p.num) continue
+    const b = baseSceneNum(p.num)
+    if (!b) continue
+    if (!pByBase.has(b)) pByBase.set(b, [])
+    pByBase.get(b).push(p)
+  }
+  for (const [b, pList] of pByBase) {
+    const eList = eAll.filter(e => !usedE.has(e.scene.id) && baseSceneNum(e.scene.sceneNumber) === b)
+    if (eList.length) pairUp(pList, eList, 60)
+  }
+
+  // ── Supporting-artist count rows ────────────────────────────────────────────
+  // The importer owns only the unnamed "SAs ×N" row of a scene. It never
+  // touches named groups, and never adds an unnamed count to a scene that
+  // already has named groups or stand-ins (those come from the breakdown).
+  let summaryNewSAs = 0, summaryChangedSAs = 0
+  function saRowsOf(e) {
+    const num = String(e.scene.sceneNumber ?? '').trim()
+    const sameNumOnDay = (e.day.scenes ?? []).filter(sc => String(sc.sceneNumber ?? '').trim() === num).length
+    const rows = []
+    for (const cat of ['extras', 'standins']) {
+      for (const r of e.day.extras?.[cat] ?? []) {
+        if (r.sceneId === e.scene.id) rows.push({ ...r, cat })
+        else if (!r.sceneId && num && sameNumOnDay === 1 && String(r.scene ?? '').trim() === num) rows.push({ ...r, cat })
+      }
+    }
+    return rows
+  }
+  function reconcileSa(dayId, ps, e, sceneId) {
     const saNum = parseInt(ps.saCount, 10)
     if (isNaN(saNum) || saNum <= 0) return
-    const sceneStr = String(ps.sceneNumber ?? '')
-
-    const existingExtras = existingDay?.extras?.extras ?? []
-    const managedRow = existingExtras.find(
-      e => String(e.scene ?? '') === sceneStr && !String(e.saName ?? '').trim()
-    )
-
-    if (managedRow) {
-      if (managedRow.totalNumber !== saNum) {
-        extrasToUpdate.push({ id: managedRow.id, totalNumber: saNum })
-        summaryChangedSAs++
+    if (e) {
+      const rows = saRowsOf(e)
+      const managed = rows.find(r => r.cat === 'extras' && !String(r.saName ?? '').trim() && !String(r.description ?? '').trim() && !r.doodId)
+      if (managed) {
+        if (managed.totalNumber !== saNum) { extrasToUpdate.push({ id: managed.id, totalNumber: saNum }); summaryChangedSAs++ }
+        return
       }
-      return
+      if (rows.length) return
     }
     extrasToInsert.push({
-      id: crypto.randomUUID(),
-      dayId,
-      sceneId,
-      scene: ps.sceneNumber ?? '',
-      saName: '',
-      totalNumber: saNum,
+      id: crypto.randomUUID(), dayId, sceneId, scene: ps.sceneNumber ?? '', saName: '', totalNumber: saNum,
       sortOrder: extrasToInsert.filter(x => x.dayId === dayId).length,
     })
     summaryNewSAs++
   }
 
-  // ── Day + scene reconciliation ───────────────────────────────────────────────
+  // ── 3. Build the plan, day by day ───────────────────────────────────────────
   let summaryNewDays = 0, summaryChangedDays = 0, summaryNewScenes = 0, summaryChangedScenes = 0
-  let summaryNewSAs = 0, summaryChangedSAs = 0
+  const dayName = d => d.dayCategory === 'unscheduled' ? 'Unscheduled' : d.dayNumber != null ? `Day ${d.dayNumber}` : (d.dayLabel || d.dayCategory || 'Day')
 
-  for (const pDay of (parsed.days ?? [])) {
-    // Skip weekend rest days — only midweek rest days are meaningful.
-    if (pDay.type === 'rest' && pDay.date) {
-      const dow = new Date(pDay.date + 'T00:00:00').getDay() // 0 = Sun, 6 = Sat
-      if (dow === 0 || dow === 6) continue
-    }
-    const { dayCategory, isNonShootDay, dayLabel } = dayTypeToCategory(pDay.type)
+  slots.forEach((slot, si) => {
+    const { pDay, matched, dayId, dayCategory, isNonShootDay, dayLabel } = slot
     const pLocation = pDay.location ?? ''
-
-    // Main days match by number/date; non-main days (prep/splinter/unscheduled)
-    // match by scene-number overlap so a re-import keeps a day the user has
-    // since dated rather than duplicating it.
-    const matched = dayCategory === 'main'
-      ? findExistingMainMatch(pDay)
-      : findExistingNonMainMatch(pDay, dayCategory)
+    const pCall = hhmm(pDay.callTime), pWrap = hhmm(pDay.wrapTime)
+    let dayNumber, dayChanges = []
 
     if (matched) {
-      matchedExistingIds.add(matched.id)
-
-      // Does the day itself differ?
-      const dayChanges = []
-      // Resolve dayNumber: prefer parsed if present, else keep existing.
-      const newDayNumber = pDay.dayNumber != null ? pDay.dayNumber : matched.dayNumber
-      if (pDay.date && pDay.date !== matched.date)         dayChanges.push('date')
-      if (pLocation && pLocation !== (matched.location ?? '')) dayChanges.push('location')
-      if ((pDay.notes ?? '') !== (matched.notes ?? ''))   dayChanges.push('notes')
-
-      if (dayChanges.length) {
-        daysToUpdate.push({
-          id:        matched.id,
-          dayNumber: newDayNumber,
-          date:      pDay.date || matched.date,
-          location:  pLocation || matched.location || '',
-          notes:     pDay.notes ?? matched.notes ?? '',
-          _label:    `Day ${matched.dayNumber ?? '?'}`,
-        })
+      dayNumber = pDay.dayNumber != null ? pDay.dayNumber : matched.dayNumber
+      const patch = {}
+      if (dayNumber !== matched.dayNumber) { patch.dayNumber = dayNumber; dayChanges.push('number') }
+      if (pDay.date && pDay.date !== matched.date) { patch.date = pDay.date; dayChanges.push('date') }
+      if (pLocation && pLocation !== (matched.location ?? '')) {
+        // Only the first location is the schedule's; extra ones typed in are kept
+        patch.locations = [pLocation, ...(matched.locations ?? []).slice(1).filter(Boolean)]
+        dayChanges.push('location')
       }
-
-      // Scene-level reconciliation against this matched existing day.
-      const existingScenes = matched.scenes ?? []
-      const matchedSceneNums = new Set()
-      const previewScenes = []
-
-      ;(pDay.scenes ?? []).forEach((ps, idx) => {
-        const numKey = String(ps.sceneNumber ?? '').trim()
-        const resolvedCast = resolveCastIds(ps.castNumbers, castNumberToId, createPlaceholderCast)
-        const existScene = numKey
-          ? existingScenes.find(s => String(s.sceneNumber ?? '') === numKey)
-          : null
-
-        if (existScene) {
-          matchedSceneNums.add(String(existScene.sceneNumber ?? ''))
-          const changes = diffScene(ps, existScene, resolvedCast)
-          if (changes.length) {
-            scenesToUpdate.push({
-              id:            existScene.id,
-              dayId:         matched.id,
-              sceneNumber:   numKey,
-              intExt:        ps.intExt ?? 'INT',
-              location:      ps.setName ?? '',
-              dayNight:      ps.dayNight ?? 'DAY',
-              description:   buildSceneDescription(ps),
-              pages:         ps.pages ?? '',
-              storyDay:      ps.storyDay ?? '',
-              castMemberIds: resolvedCast,
-            })
-            summaryChangedScenes++
-          }
-          // Reconcile the importer SA row for this matched scene.
-          reconcileSaRow(matched.id, ps, matched, existScene.id)
-          previewScenes.push({
-            status: changes.length ? 'changed' : 'unchanged',
-            sceneNumber: numKey, intExt: ps.intExt ?? 'INT', setName: ps.setName ?? '',
-            dayNight: ps.dayNight ?? 'DAY', pages: ps.pages ?? '',
-            storyDay: ps.storyDay ?? '',
-            description: ps.description ?? '', danceSequence: ps.danceSequence ?? '',
-            castNumbers: ps.castNumbers ?? [], changes,
-            // commit metadata for drag-drop rebuild
-            sceneKey: crypto.randomUUID(),
-            commitKind: 'update', existingId: existScene.id,
-            location: ps.setName ?? '',
-            commitDescription: buildSceneDescription(ps),
-            castMemberIds: resolvedCast,
-          })
-        } else if ((() => { const g = globalSceneByNum.get(numKey); return g && !movedSceneIds.has(g.scene.id) && g.day.id !== matched.id })()) {
-          // Scene exists on a DIFFERENT day → cross-day move.
-          const g = globalSceneByNum.get(numKey)
-          emitSceneMove(g, ps, matched.id, resolvedCast)
-          summaryChangedScenes++
-          previewScenes.push({
-            status: 'moved',
-            movedFrom: `Day ${g.day.dayNumber ?? '?'}`,
-            sceneNumber: numKey, intExt: ps.intExt ?? 'INT', setName: ps.setName ?? '',
-            dayNight: ps.dayNight ?? 'DAY', pages: ps.pages ?? '',
-            storyDay: ps.storyDay ?? '',
-            description: ps.description ?? '', danceSequence: ps.danceSequence ?? '',
-            castNumbers: ps.castNumbers ?? [], changes: ['moved'],
-            sceneKey: crypto.randomUUID(),
-            commitKind: 'update', existingId: g.scene.id,
-            location: ps.setName ?? '',
-            commitDescription: buildSceneDescription(ps),
-            castMemberIds: resolvedCast,
-          })
-        } else {
-          // New scene on an existing day.
-          const newSceneId = crypto.randomUUID()
-          scenesToInsert.push({
-            id:            newSceneId,
-            dayId:         matched.id,
-            sceneNumber:   numKey,
-            intExt:        ps.intExt ?? 'INT',
-            location:      ps.setName ?? '',
-            dayNight:      ps.dayNight ?? 'DAY',
-            description:   buildSceneDescription(ps),
-            pages:         ps.pages ?? '',
-            storyDay:      ps.storyDay ?? '',
-            castMemberIds: resolvedCast,
-            sortOrder:     idx,
-          })
-          reconcileSaRow(matched.id, ps, matched, newSceneId)
-          summaryNewScenes++
-          previewScenes.push({
-            status: 'new',
-            sceneNumber: numKey, intExt: ps.intExt ?? 'INT', setName: ps.setName ?? '',
-            dayNight: ps.dayNight ?? 'DAY', pages: ps.pages ?? '',
-            storyDay: ps.storyDay ?? '',
-            description: ps.description ?? '', danceSequence: ps.danceSequence ?? '',
-            castNumbers: ps.castNumbers ?? [], changes: [],
-            sceneKey: crypto.randomUUID(),
-            commitKind: 'insert', existingId: newSceneId,
-            location: ps.setName ?? '',
-            commitDescription: buildSceneDescription(ps),
-            castMemberIds: resolvedCast,
-          })
-        }
-      })
-
-      // Existing scenes on this day not present in the PDF → flag (no auto-delete).
-      for (const es of existingScenes) {
-        if (movedSceneIds.has(es.id)) continue
-        if (!matchedSceneNums.has(String(es.sceneNumber ?? ''))) {
-          scenesUnmatched.push({
-            id: es.id, dayId: matched.id, sceneNumber: es.sceneNumber ?? '',
-            dayLabel: `Day ${matched.dayNumber ?? '?'}`,
-          })
-        }
-      }
-
-      const dayStatus = dayChanges.length || previewScenes.some(s => s.status !== 'unchanged')
-        ? 'changed' : 'unchanged'
-      if (dayStatus === 'changed') summaryChangedDays++
-
-      preview.push({
-        status: dayStatus,
-        dayKey: matched.id, dayIsNew: false,
-        dayNumber: newDayNumber, date: pDay.date || matched.date,
-        location: pLocation || matched.location || '',
-        dayCategory, weekLabel: pDay.weekLabel ?? '', notes: pDay.notes ?? '',
-        scenes: previewScenes,
-      })
-
+      // An empty PDF note never wipes a note that's already there
+      if ((pDay.notes ?? '') && pDay.notes !== (matched.notes ?? '')) { patch.notes = pDay.notes; dayChanges.push('notes') }
+      if (pCall && pCall !== hhmm(matched.generalCall)) { patch.generalCall = pCall; dayChanges.push('call') }
+      if (pWrap && pWrap !== hhmm(matched.wrapTime)) { patch.wrapTime = pWrap; dayChanges.push('wrap') }
+      if (dayChanges.length) daysToUpdate.push({ id: matched.id, patch, changes: dayChanges, _label: dayName(matched) })
     } else {
-      // ── New day ────────────────────────────────────────────────────────────
-      const dayId = crypto.randomUUID()
-      const sortOrder = nextSortOrder++
-      // Assign a day number: parsed value if given, else auto for main shooting days.
-      let dayNumber = pDay.dayNumber ?? null
-      if (dayCategory === 'main' && !isNonShootDay && dayNumber == null) {
-        dayNumber = nextMainDayNumber++
-      } else if (dayCategory === 'main' && !isNonShootDay && dayNumber != null) {
-        nextMainDayNumber = Math.max(nextMainDayNumber, dayNumber + 1)
-      } else if (isNonShootDay) {
-        dayNumber = null
-      }
-
+      dayNumber = pDay.dayNumber ?? null
+      if (dayCategory === 'main' && !isNonShootDay && dayNumber == null) dayNumber = nextMainDayNumber++
+      else if (dayCategory === 'main' && !isNonShootDay) nextMainDayNumber = Math.max(nextMainDayNumber, dayNumber + 1)
+      else dayNumber = null
       daysToInsert.push({
-        id: dayId, dayNumber, date: pDay.date ?? '', location: pLocation,
-        unitBase: '', isNonShootDay, notes: pDay.notes ?? '',
-        sortOrder, dayCategory, dayLabel,
+        id: dayId, dayNumber, date: pDay.date ?? '', location: pLocation, unitBase: '', isNonShootDay,
+        notes: pDay.notes ?? '', sortOrder: nextSortOrder++, dayCategory, dayLabel,
+        generalCall: pCall, wrapTime: pWrap,
       })
       summaryNewDays++
+    }
 
-      // All scenes for a new day → scenesToInsert referencing the new day id.
-      const previewScenes = []
-      ;(pDay.scenes ?? []).forEach((ps, idx) => {
-        const resolvedCast = resolveCastIds(ps.castNumbers, castNumberToId, createPlaceholderCast)
-        const numKey = String(ps.sceneNumber ?? '').trim()
-        const gMove = numKey ? globalSceneByNum.get(numKey) : null
-        if (gMove && !movedSceneIds.has(gMove.scene.id)) {
-          // Scene moved onto this brand-new day.
-          emitSceneMove(gMove, ps, dayId, resolvedCast)
-          summaryChangedScenes++
-          previewScenes.push({
-            status: 'moved',
-            movedFrom: `Day ${gMove.day.dayNumber ?? '?'}`,
-            sceneNumber: numKey, intExt: ps.intExt ?? 'INT', setName: ps.setName ?? '',
-            dayNight: ps.dayNight ?? 'DAY', pages: ps.pages ?? '',
-            storyDay: ps.storyDay ?? '',
-            description: ps.description ?? '', danceSequence: ps.danceSequence ?? '',
-            castNumbers: ps.castNumbers ?? [], changes: ['moved'],
-            sceneKey: crypto.randomUUID(),
-            commitKind: 'update', existingId: gMove.scene.id,
-            location: ps.setName ?? '',
-            commitDescription: buildSceneDescription(ps),
-            castMemberIds: resolvedCast,
-          })
-          return
+    const previewScenes = []
+    pAll.filter(p => p.si === si).forEach(p => {
+      const { ps, idx, num } = p
+      const resolvedCast = resolveCastIds(ps.castNumbers, castNumberToId, createPlaceholderCast)
+      const e = pairOf.get(p)
+      const fields = {
+        dayId, sceneNumber: num, intExt: ps.intExt ?? 'INT', location: ps.setName ?? '',
+        dayNight: ps.dayNight ?? 'DAY', description: buildSceneDescription(ps),
+        pages: ps.pages ?? '', storyDay: ps.storyDay ?? '', castMemberIds: resolvedCast,
+      }
+      const pv = {
+        sceneNumber: num, intExt: fields.intExt, setName: ps.setName ?? '', dayNight: fields.dayNight,
+        pages: fields.pages, storyDay: fields.storyDay, description: ps.description ?? '',
+        danceSequence: ps.danceSequence ?? '', castNumbers: ps.castNumbers ?? [],
+        sceneKey: crypto.randomUUID(), location: fields.location,
+        commitDescription: fields.description, castMemberIds: resolvedCast,
+      }
+      if (e) {
+        const changes = diffScene(ps, e.scene, resolvedCast)
+        const oldNum = String(e.scene.sceneNumber ?? '').trim()
+        if (oldNum !== num) changes.unshift(`was ${oldNum}`)
+        const moved = e.day.id !== dayId
+        if (moved) {
+          // Unlinked SA rows that name this scene travel too (linked rows
+          // follow their scene automatically when the plan is applied)
+          const sameNumOnDay = (e.day.scenes ?? []).filter(sc => String(sc.sceneNumber ?? '').trim() === oldNum).length
+          if (oldNum && sameNumOnDay === 1) saMoves.push({ sceneNumber: oldNum, fromDayId: e.day.id, toDayId: dayId })
         }
-        const newSceneId = crypto.randomUUID()
-        scenesToInsert.push({
-          id:            newSceneId,
-          dayId,
-          sceneNumber:   numKey,
-          intExt:        ps.intExt ?? 'INT',
-          location:      ps.setName ?? '',
-          dayNight:      ps.dayNight ?? 'DAY',
-          description:   buildSceneDescription(ps),
-          pages:         ps.pages ?? '',
-          storyDay:      ps.storyDay ?? '',
-          castMemberIds: resolvedCast,
-          sortOrder:     idx,
-        })
-        reconcileSaRow(dayId, ps, null, newSceneId)
-        summaryNewScenes++
+        if (moved || changes.length) { scenesToUpdate.push({ id: e.scene.id, ...fields }); summaryChangedScenes++ }
+        reconcileSa(dayId, ps, e, e.scene.id)
         previewScenes.push({
-          status: 'new',
-          sceneNumber: numKey,
-          intExt: ps.intExt ?? 'INT', setName: ps.setName ?? '',
-          dayNight: ps.dayNight ?? 'DAY', pages: ps.pages ?? '',
-          storyDay: ps.storyDay ?? '',
-          description: ps.description ?? '', danceSequence: ps.danceSequence ?? '',
-          castNumbers: ps.castNumbers ?? [], changes: [],
-          sceneKey: crypto.randomUUID(),
-          commitKind: 'insert', existingId: newSceneId,
-          location: ps.setName ?? '',
-          commitDescription: buildSceneDescription(ps),
-          castMemberIds: resolvedCast,
+          ...pv, status: moved ? 'moved' : changes.length ? 'changed' : 'unchanged',
+          movedFrom: moved ? dayName(e.day) : undefined,
+          changes: moved ? [`from ${dayName(e.day)}`, ...changes] : changes,
+          commitKind: 'update', existingId: e.scene.id,
         })
-      })
+      } else {
+        const newSceneId = crypto.randomUUID()
+        scenesToInsert.push({ id: newSceneId, ...fields, sortOrder: idx })
+        reconcileSa(dayId, ps, null, newSceneId)
+        summaryNewScenes++
+        previewScenes.push({ ...pv, status: 'new', changes: [], commitKind: 'insert', existingId: newSceneId })
+      }
+    })
 
-      preview.push({
-        status: 'new',
-        dayKey: dayId, dayIsNew: true,
-        dayNumber, date: pDay.date ?? '', location: pLocation,
-        dayCategory, weekLabel: pDay.weekLabel ?? '', notes: pDay.notes ?? '',
-        scenes: previewScenes,
-      })
-    }
+    const status = !matched ? 'new'
+      : (dayChanges.length || previewScenes.some(sc => sc.status !== 'unchanged')) ? 'changed' : 'unchanged'
+    if (matched && status === 'changed') summaryChangedDays++
+    preview.push({
+      status, dayKey: dayId, dayIsNew: !matched,
+      dayNumber, date: pDay.date || matched?.date || '',
+      location: pLocation || matched?.location || '',
+      dayCategory, weekLabel: pDay.weekLabel ?? '', notes: pDay.notes || matched?.notes || '',
+      callTime: pCall, wrapTime: pWrap, dayChanges,
+      scenes: previewScenes,
+    })
+  })
+
+  // ── 4. What the PDF no longer has ───────────────────────────────────────────
+  // Scenes on days the PDF covers that weren't paired with anything. Flagged
+  // only — the user ticks what to remove (and removed scenes are recoverable).
+  for (const e of eAll) {
+    if (usedE.has(e.scene.id) || !matchedExistingIds.has(e.day.id)) continue
+    scenesUnmatched.push({
+      id: e.scene.id, dayId: e.day.id, sceneNumber: e.scene.sceneNumber ?? '',
+      setName: e.scene.location ?? '', dayLabel: dayName(e.day),
+    })
   }
-
-  // ── Existing main days not matched by any parsed day → flag for review. ──────
   for (const ed of existingMainDays) {
-    if (!matchedExistingIds.has(ed.id)) {
-      daysUnmatched.push({
-        id: ed.id, dayNumber: ed.dayNumber ?? null, date: ed.date ?? '',
-        label: `Day ${ed.dayNumber ?? '?'}${ed.date ? ` · ${ed.date}` : ''}`,
-      })
-    }
+    if (matchedExistingIds.has(ed.id)) continue
+    daysUnmatched.push({
+      id: ed.id, dayNumber: ed.dayNumber ?? null, date: ed.date ?? '',
+      sceneCount: (ed.scenes ?? []).length,
+      label: `Day ${ed.dayNumber ?? '?'}${ed.date ? ` · ${ed.date}` : ''}`,
+    })
   }
 
-  // Build a preview-friendly cast list (new + changed), sorted by cast number.
   const castById = new Map(existingCast.map(c => [c.id, c]))
   const castPreview = [
-    ...castToInsert.map(c => ({
-      status: 'new',
-      castNumber: c.castNumber,
-      name: c.name,
-      notes: c.notes,
-    })),
+    ...castToInsert.map(c => ({ status: 'new', castNumber: c.castNumber, name: c.name, notes: c.notes })),
     ...castToUpdate.map(c => {
       const old = castById.get(c.id)
-      return {
-        status: 'changed',
-        castNumber: c.castNumber,
-        name: c.name,
-        notes: c.notes,
-        oldName: old?.name ?? '',
-        oldNotes: old?.notes ?? '',
-      }
+      return { status: 'changed', castNumber: c.castNumber, name: c.name, notes: c.notes, oldName: old?.name ?? '', oldNotes: old?.notes ?? '' }
     }),
-  ].sort((a, b) =>
-    castNumCompare(a.castNumber, b.castNumber)
-  )
-
-  // A move detected AFTER its old day was processed may already be in the
-  // unmatched list — strip it.
-  const scenesUnmatchedFinal = scenesUnmatched.filter(su => !movedSceneIds.has(su.id))
+  ].sort((a, b) => castNumCompare(a.castNumber, b.castNumber))
 
   return {
-    // commit lists
     castToInsert, castToUpdate, daysToInsert, daysToUpdate, scenesToInsert, scenesToUpdate,
     extrasToInsert, extrasToUpdate, saMoves,
     dayIdsToDelete, sceneIdsToDelete,
-    // preview
     summary: {
-      newDays:       summaryNewDays,
-      changedDays:   summaryChangedDays,
-      newScenes:     summaryNewScenes,
-      changedScenes: summaryChangedScenes,
-      newCast:       castToInsert.length,
-      changedCast:   castToUpdate.length,
-      newSAs:        summaryNewSAs,
-      changedSAs:    summaryChangedSAs,
+      newDays: summaryNewDays, changedDays: summaryChangedDays,
+      newScenes: summaryNewScenes, changedScenes: summaryChangedScenes,
+      movedScenes: preview.reduce((n, d) => n + d.scenes.filter(sc => sc.status === 'moved').length, 0),
+      newCast: castToInsert.length, changedCast: castToUpdate.length,
+      newSAs: summaryNewSAs, changedSAs: summaryChangedSAs,
+      parsedScenes: pAll.length,
     },
-    castPreview,
-    daysUnmatched, scenesUnmatched: scenesUnmatchedFinal, preview,
+    castPreview, droppedSections,
+    daysUnmatched, scenesUnmatched, preview,
   }
 }

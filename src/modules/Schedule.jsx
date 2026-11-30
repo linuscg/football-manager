@@ -20,6 +20,49 @@ function addDays(dateStr, n) {
   return [d.getFullYear(), String(d.getMonth()+1).padStart(2,'0'), String(d.getDate()).padStart(2,'0')].join('-')
 }
 
+// Scenes removed from the schedule (by hand or by an import) are kept here,
+// with their Additional Info, until restored or removed for good.
+function DeletedScenes({ scenes, onRestore, onPurge }) {
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(null)
+  if (!scenes.length) return null
+  const run = async (key, fn) => { setBusy(key); try { await fn() } finally { setBusy(null) } }
+  return (
+    <div className="sched-deleted">
+      <button className="sched-deleted-toggle" onClick={() => setOpen(o => !o)}>
+        {open ? '▾' : '▸'} Deleted scenes ({scenes.length})
+      </button>
+      {open && (
+        <div className="sched-deleted-body">
+          <div className="sched-deleted-note">
+            Removed from the schedule but kept, with their props, SAs and notes. Restore puts a scene back on the day it was on.
+            <button
+              className="sched-import-link" disabled={!!busy}
+              onClick={() => { if (window.confirm(`Permanently remove all ${scenes.length} deleted scenes? This can't be undone.`)) run('all', () => onPurge(scenes.map(sc => sc.id))) }}
+            >Empty</button>
+          </div>
+          {scenes.map(sc => (
+            <div key={sc.id} className="sched-deleted-row">
+              <span className="sched-import-scene-num">{sc.sceneNumber || '—'}</span>
+              <span className="sched-import-scene-tag">{sc.intExt}</span>
+              <span className="sched-deleted-set">{sc.location}<em>{sc.description}</em></span>
+              <span className="sched-import-scene-meta">{sc.deletedFrom ? `was on ${sc.deletedFrom}` : ''}</span>
+              <span className="sched-import-scene-meta">{sc.deletedAt ? new Date(sc.deletedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : ''}</span>
+              <button className="pm-btn pm-btn--ghost pm-btn--sm" disabled={!!busy} onClick={() => run(sc.id, () => onRestore(sc.id))}>
+                {busy === sc.id ? 'Restoring…' : 'Restore'}
+              </button>
+              <button
+                className="sched-deleted-x" title="Remove for good" disabled={!!busy}
+                onClick={() => { if (window.confirm(`Permanently remove scene ${sc.sceneNumber || ''}? This can't be undone.`)) run(sc.id, () => onPurge([sc.id])) }}
+              >×</button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function Schedule({ store, actions }) {
   const { shootDays, production, castMembers } = store
   const { resources, bookings } = useCrewStore()
@@ -469,6 +512,12 @@ export default function Schedule({ store, actions }) {
           </button>
         </div>
       )}
+
+      <DeletedScenes
+        scenes={store.deletedScenes ?? []}
+        onRestore={actions.restoreScene}
+        onPurge={actions.purgeDeletedScenes}
+      />
 
       {importOpen && (
         <ScheduleImportModal

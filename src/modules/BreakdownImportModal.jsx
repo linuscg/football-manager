@@ -13,6 +13,8 @@ export default function BreakdownImportModal({ shootDays, castMembers, onApply, 
   const [fileName, setFileName] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const [filter, setFilter] = useState('all')
+  const [scenes, setScenes] = useState(null)
+  const [fixDays, setFixDays] = useState(true)
   const fileRef = useRef(null)
 
   async function handleFile(file) {
@@ -23,13 +25,20 @@ export default function BreakdownImportModal({ shootDays, castMembers, onApply, 
       const items = await extractPdfItems(file)
       const scenes = parseBreakdownItems(items)
       if (!scenes.length) throw new Error('No scenes found. This importer reads Movie Magic "Breakdown" reports (one block per scene starting "Scene 12  INT  SET…").')
-      setResult(buildBreakdownPlan(scenes, { shootDays, castMembers }))
+      setScenes(scenes)
+      setResult(buildBreakdownPlan(scenes, { shootDays, castMembers }, { fixDays }))
       setPhase('preview')
     } catch (e) {
       console.error('[breakdown import]', e)
       setError(e.message || String(e))
       setPhase('error')
     }
+  }
+
+  function toggleFixDays() {
+    const next = !fixDays
+    setFixDays(next)
+    if (scenes) setResult(buildBreakdownPlan(scenes, { shootDays, castMembers }, { fixDays: next }))
   }
 
   async function apply() {
@@ -105,6 +114,21 @@ export default function BreakdownImportModal({ shootDays, castMembers, onApply, 
                 {s.saPlaceholders > 0 && <> {s.saPlaceholders} unnamed SA count{s.saPlaceholders === 1 ? '' : 's'} from the schedule import will be replaced by the named groups.</>}
                 {s.notInBreakdown.length > 0 && <> {s.notInBreakdown.length} scheduled scene{s.notInBreakdown.length === 1 ? '' : 's'} aren&rsquo;t in this breakdown and are left as they are.</>}
               </div>
+
+              {s.dayMismatches.length > 0 && (
+                <div className="sched-import-warn">
+                  <strong>{s.dayMismatches.length} scene{s.dayMismatches.length === 1 ? ' is' : 's are'} on a different day in the schedule than in this breakdown.</strong>
+                  <label className="sched-import-warn-opt">
+                    <input type="checkbox" checked={fixDays} onChange={toggleFixDays} />
+                    <span>Move {s.dayMismatches.length === 1 ? 'it' : 'them'} to the breakdown&rsquo;s day (the breakdown is read exactly; the one-line schedule is read by AI and can misplace a scene)</span>
+                  </label>
+                  <ul>
+                    {s.dayMismatches.map((m, i) => (
+                      <li key={i}>Scene {m.sceneNumber} <em>{m.setName}</em> — schedule: {m.scheduleDay}, breakdown: Day {m.breakdownDay}{!m.fixable && ' (that day isn’t on the schedule)'}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               <div className="bd-filter">
                 {[['all', 'All'], ['matched', 'Matched'], ['new', 'New']].map(([k, l]) => (

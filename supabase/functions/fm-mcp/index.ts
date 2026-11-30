@@ -243,8 +243,8 @@ const TOOLS: Tool[] = [
         (d.date && d.date >= from && d.date <= to) || (a.include_unscheduled && d.day_category === 'unscheduled'))
       const ids = days.map(d => d.id)
       const [scenes, extras, cast] = await Promise.all([
-        pagedIn(ids, c => ctx.db.from('scenes').select('id, day_id, scene_number, int_ext, location, day_night, description, pages, story_day, episode_number, cast_member_ids, sort_order').in('day_id', c).order('sort_order')),
-        pagedIn(ids, c => ctx.db.from('day_extras').select('day_id, category, total_number, link_key').in('day_id', c)),
+        pagedIn(ids, c => ctx.db.from('scenes').select('id, day_id, scene_number, int_ext, location, day_night, description, pages, story_day, episode_number, cast_member_ids, sort_order').in('day_id', c).is('deleted_at', null).order('sort_order')),
+        pagedIn(ids, c => ctx.db.from('day_extras').select('day_id, category, total_number, link_key').in('day_id', c).is('deleted_at', null)),
         loadCast(ctx, p.id),
       ])
       const castNum = new Map(cast.map(c => [c.id, c.cast_number || c.name]))
@@ -279,14 +279,14 @@ const TOOLS: Tool[] = [
       const days = await loadDays(ctx, p.id)
       const dayById = new Map(days.map(d => [d.id, d]))
       const want = norm(a.scene_number)
-      const all = await pagedIn(days.map(d => d.id), c => ctx.db.from('scenes').select('id, day_id, scene_number, int_ext, location, day_night, description, pages, story_day, episode_number, cast_member_ids').in('day_id', c))
+      const all = await pagedIn(days.map(d => d.id), c => ctx.db.from('scenes').select('id, day_id, scene_number, int_ext, location, day_night, description, pages, story_day, episode_number, cast_member_ids').in('day_id', c).is('deleted_at', null))
       const base = (s: string) => norm(s).replace(/\s*(pt\.?\s*\d.*|cont.*)$/, '')
       let hits = all.filter(s => norm(s.scene_number) === want)
       if (!hits.length) hits = all.filter(s => base(s.scene_number) === base(want))
       if (!hits.length) throw new ToolError(`No scene ${a.scene_number} on ${p.name}'s schedule.`)
       const cast = await loadCast(ctx, p.id)
       const castBy = new Map(cast.map(c => [c.id, c]))
-      const extras = await pagedIn(hits.map(h => h.id), c => ctx.db.from('day_extras').select('scene_id, category, description, sa_name, total_number, dood_id').in('scene_id', c).order('sort_order'))
+      const extras = await pagedIn(hits.map(h => h.id), c => ctx.db.from('day_extras').select('scene_id, category, description, sa_name, total_number, dood_id').in('scene_id', c).is('deleted_at', null).order('sort_order'))
       return {
         production: p.name,
         strips: hits.map(s => {
@@ -510,8 +510,8 @@ const TOOLS: Tool[] = [
         const days = (await loadDays(ctx, p.id)).filter(d => d.date === date)
         const ids = days.map(d => d.id)
         const [scenes, extras] = await Promise.all([
-          pagedIn(ids, c => ctx.db.from('scenes').select('day_id, scene_number, int_ext, location, day_night, pages').in('day_id', c).order('sort_order')),
-          pagedIn(ids, c => ctx.db.from('day_extras').select('day_id, category, total_number, link_key').in('day_id', c)),
+          pagedIn(ids, c => ctx.db.from('scenes').select('day_id, scene_number, int_ext, location, day_night, pages').in('day_id', c).is('deleted_at', null).order('sort_order')),
+          pagedIn(ids, c => ctx.db.from('day_extras').select('day_id, category, total_number, link_key').in('day_id', c).is('deleted_at', null)),
         ])
         out.schedule = days.length ? days.map(d => clean({
           day: dayName(d), type: d.day_type, location: d.location, unit_base: d.unit_base, general_call: d.general_call, wrap: d.wrap_time, notes: d.notes,

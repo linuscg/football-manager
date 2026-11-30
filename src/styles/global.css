@@ -11847,3 +11847,19 @@ table.sa-table { display: table; width: 100%; }
 .pm-g-cell.pm-g-cell--nocater::after {
   content: 'O'; position: absolute; right: 1px; bottom: 0; font-size: 7px; font-weight: 700; color: #6b7280; line-height: 1;
 }
+
+/* Schedule: deleted scenes + import warnings */
+.sched-deleted { margin: 28px 0 8px; border-top: 1px solid #e5e7eb; padding-top: 12px; }
+.sched-deleted-toggle { background: none; border: 0; padding: 4px 0; font-size: 13px; font-weight: 600; color: #6b7280; cursor: pointer; }
+.sched-deleted-body { margin-top: 8px; }
+.sched-deleted-note { font-size: 12px; color: #6b7280; margin-bottom: 8px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.sched-deleted-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border: 1px solid #eef0f3; border-radius: 6px; margin-bottom: 4px; font-size: 13px; background: #fafafa; }
+.sched-deleted-set { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sched-deleted-set em { font-style: normal; font-weight: 400; color: #6b7280; margin-left: 8px; }
+.sched-deleted-x { background: none; border: 0; color: #9ca3af; font-size: 16px; cursor: pointer; padding: 0 4px; }
+.sched-deleted-x:hover { color: #b91c1c; }
+.sched-import-link { background: none; border: 0; padding: 0; color: #2563eb; font-size: inherit; cursor: pointer; text-decoration: underline; }
+.sched-import-warn { background: #fff7ed; border: 1px solid #fdba74; border-radius: 6px; padding: 10px 12px; margin: 10px 0; font-size: 13px; color: #7c2d12; }
+.sched-import-warn ul { margin: 6px 0 0; padding-left: 18px; }
+.sched-import-warn-opt { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; }
+.sched-import-warn-text { font-style: italic; margin: 4px 0; }

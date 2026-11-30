@@ -196,6 +196,7 @@ export function useScheduleStore() {
     },
     shootDays:   [],
     castMembers: [],
+    deletedScenes: [],
   })
 
   // Guards against the production-switch race: a slow loadAll for the previous
@@ -230,6 +231,7 @@ export function useScheduleStore() {
         for (let from = 0; ; from += PAGE) {
           const { data, error: scenesErr } = await supabase.from('scenes').select('*')
             .in('day_id', dayIds)
+            .is('deleted_at', null)
             .order('sort_order', { ascending: true })
             .order('id', { ascending: true })
             .range(from, from + PAGE - 1)
@@ -245,6 +247,7 @@ export function useScheduleStore() {
         for (let from = 0; ; from += PAGE) {
           const { data, error: extrasErr } = await supabase.from('day_extras').select('*')
             .in('day_id', dayIds)
+            .is('deleted_at', null)
             .order('sort_order', { ascending: true })
             .order('id', { ascending: true })
             .range(from, from + PAGE - 1)
@@ -259,6 +262,16 @@ export function useScheduleStore() {
         .eq('production_id', prodId)
         .order('sort_order', { ascending: true })
       if (castErr) throw castErr
+
+      // Deleted scenes (kept for the Schedule's "Deleted scenes" section)
+      let deletedRows = []
+      if (dayIds.length) {
+        const { data, error: delErr } = await supabase.from('scenes').select('*')
+          .in('day_id', dayIds).not('deleted_at', 'is', null)
+          .order('deleted_at', { ascending: false }).limit(1000)
+        if (delErr) throw delErr
+        deletedRows = data ?? []
+      }
 
       const byDay = {}
       for (const sc of scenes ?? []) {
@@ -280,6 +293,9 @@ export function useScheduleStore() {
         production:  mapProduction(prod),
         shootDays:   (days ?? []).map(d => mapDay(d, byDay[d.id] ?? [], extrasByDay[d.id] ?? [])),
         castMembers: (castRows ?? []).map(mapCastMember),
+        deletedScenes: deletedRows.map(r => ({
+          ...mapScene(r), dayId: r.day_id, deletedAt: r.deleted_at, deletedFrom: r.deleted_from ?? '',
+        })),
       })
       setError(null)
     } catch (err) {
@@ -680,16 +696,72 @@ export function useScheduleStore() {
     dbWrite(supabase.from('scenes').insert({ id: newId, day_id: dayId, sort_order: sortOrder }))
   }
 
+  // "Day 19 · 2027-01-25" — where a deleted scene sat
+  function dayLabelFor(day) {
+    if (!day) return ''
+    const base = day.dayCategory === 'unscheduled' ? 'Unscheduled'
+      : day.dayNumber != null ? `Day ${day.dayNumber}`
+      : (day.dayLabel || (day.dayCategory ? day.dayCategory[0].toUpperCase() + day.dayCategory.slice(1) : 'Day'))
+    return day.date ? `${base} · ${day.date}` : base
+  }
+
+  // Scenes are never destroyed outright: deleting one sets deleted_at on it
+  // and on the Additional Info rows tied to it, so it drops out of every view
+  // but can be restored from the Schedule's "Deleted scenes" section.
+  async function archiveScenesInDb(ids, labelById = {}) {
+    const now = new Date().toISOString()
+    const byLabel = new Map()
+    for (const id of ids) { const l = labelById[id] ?? ''; if (!byLabel.has(l)) byLabel.set(l, []); byLabel.get(l).push(id) }
+    for (const [label, group] of byLabel) {
+      for (let i = 0; i < group.length; i += 200) {
+        const part = group.slice(i, i + 200)
+        const r1 = await supabase.from('scenes').update({ deleted_at: now, deleted_from: label }).in('id', part)
+        if (r1.error) throw new Error(`delete scenes: ${r1.error.message}`)
+        const r2 = await supabase.from('day_extras').update({ deleted_at: now }).in('scene_id', part).is('deleted_at', null)
+        if (r2.error) throw new Error(`delete scene items: ${r2.error.message}`)
+      }
+    }
+  }
+
   function deleteScene(dayId, sceneId) {
+    const day = store.shootDays.find(d => d.id === dayId)
+    const scene = day?.scenes.find(sc => sc.id === sceneId)
+    const label = dayLabelFor(day)
     optimistic(s => ({
       ...s,
-      shootDays: s.shootDays.map(d =>
-        d.id === dayId
-          ? { ...d, scenes: d.scenes.filter(sc => sc.id !== sceneId) }
-          : d
-      ),
+      shootDays: s.shootDays.map(d => {
+        if (d.id !== dayId) return d
+        const extras = {}
+        for (const [cat, items] of Object.entries(d.extras ?? {})) {
+          const keep = items.filter(e => e.sceneId !== sceneId)
+          if (keep.length) extras[cat] = keep
+        }
+        return { ...d, scenes: d.scenes.filter(sc => sc.id !== sceneId), extras }
+      }),
+      deletedScenes: scene
+        ? [{ ...scene, dayId, deletedAt: new Date().toISOString(), deletedFrom: label }, ...(s.deletedScenes ?? [])]
+        : (s.deletedScenes ?? []),
     }))
-    dbWrite(supabase.from('scenes').delete().eq('id', sceneId))
+    dbWrite(archiveScenesInDb([sceneId], { [sceneId]: label }).then(() => ({ error: null }), e => ({ error: e })))
+  }
+
+  // Put a deleted scene (and its Additional Info) back on the day it was on.
+  async function restoreScene(sceneId) {
+    const r1 = await supabase.from('scenes').update({ deleted_at: null, deleted_from: null }).eq('id', sceneId)
+    if (!r1.error) await supabase.from('day_extras').update({ deleted_at: null }).eq('scene_id', sceneId).not('deleted_at', 'is', null)
+    await loadAll()
+    return r1.error ? { ok: false, error: r1.error.message } : { ok: true }
+  }
+
+  // Remove deleted scenes for good (and the items that were deleted with them).
+  async function purgeDeletedScenes(sceneIds) {
+    for (let i = 0; i < sceneIds.length; i += 200) {
+      const part = sceneIds.slice(i, i + 200)
+      await supabase.from('day_extras').delete().in('scene_id', part).not('deleted_at', 'is', null)
+      await supabase.from('scenes').delete().in('id', part).not('deleted_at', 'is', null)
+    }
+    await loadAll()
+    return { ok: true }
   }
 
   function updateScene(dayId, sceneId, field, value) {
@@ -1149,99 +1221,122 @@ export function useScheduleStore() {
   // in batched writes, then reloads everything.
   async function applyScheduleImport(plan) {
     const prodId = getCurrentProductionId()
+    const chk = (res, what) => { if (res.error) throw new Error(`${what}: ${res.error.message}`) }
+    const chunks = (arr, n = 200) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n))
     try {
       // 1. New cast members
       if (plan.castToInsert?.length) {
-        await supabase.from('cast_members').insert(plan.castToInsert.map(c => ({
+        chk(await supabase.from('cast_members').insert(plan.castToInsert.map(c => ({
           id: c.id, production_id: prodId, name: c.name, role: c.role ?? '',
           notes: c.notes ?? '', cast_number: c.castNumber, sort_order: c.sortOrder,
-        })))
+        }))), 'cast')
       }
       // 1b. Update changed cast members (name/notes only — never role/sortOrder)
       for (const c of (plan.castToUpdate ?? [])) {
-        await supabase.from('cast_members').update({ name: c.name, notes: c.notes ?? '' }).eq('id', c.id)
+        chk(await supabase.from('cast_members').update({ name: c.name, notes: c.notes ?? '' }).eq('id', c.id), 'cast update')
       }
-      // 2. Delete removed scenes
-      if (plan.sceneIdsToDelete?.length) {
-        await supabase.from('scenes').delete().in('id', plan.sceneIdsToDelete)
-      }
-      // 3. Delete removed days
-      if (plan.dayIdsToDelete?.length) {
-        await supabase.from('shoot_days').delete().in('id', plan.dayIdsToDelete)
-      }
-      // 4. Insert new days
+      // 2. Insert new days (before anything is moved onto them)
       if (plan.daysToInsert?.length) {
-        await supabase.from('shoot_days').insert(plan.daysToInsert.map(d => ({
+        chk(await supabase.from('shoot_days').insert(plan.daysToInsert.map(d => ({
           id: d.id, production_id: prodId, day_number: d.dayNumber, date: d.date || null,
           locations: d.location ? [d.location] : [], location: null,
           unit_base: d.unitBase ?? '', is_non_shoot_day: d.isNonShootDay, notes: d.notes ?? '',
           sort_order: d.sortOrder, day_category: d.dayCategory, day_label: d.dayLabel ?? '',
-        })))
+          general_call: d.generalCall || null, wrap_time: d.wrapTime || null,
+        }))), 'new days')
       }
-      // 5. Update changed days (date/location/notes moves)
+      // 3. Removed scenes → Deleted scenes (recoverable), with their items
+      const labelById = {}
+      for (const d of store.shootDays) for (const sc of d.scenes ?? []) labelById[sc.id] = dayLabelFor(d)
+      if (plan.sceneIdsToDelete?.length) await archiveScenesInDb(plan.sceneIdsToDelete, labelById)
+
+      // 5. Update changed days — only the fields the PDF actually changed
+      const DAY_COLS = { dayNumber: 'day_number', date: 'date', locations: 'locations', notes: 'notes', generalCall: 'general_call', wrapTime: 'wrap_time' }
       for (const d of (plan.daysToUpdate ?? [])) {
-        await supabase.from('shoot_days').update({
-          day_number: d.dayNumber, date: d.date || null,
-          locations: d.location ? [d.location] : [], notes: d.notes ?? '',
-        }).eq('id', d.id)
+        const patch = {}
+        for (const [k, v] of Object.entries(d.patch ?? {})) if (DAY_COLS[k]) patch[DAY_COLS[k]] = v === '' ? null : v
+        if (Object.keys(patch).length) chk(await supabase.from('shoot_days').update(patch).eq('id', d.id), 'day update')
       }
       // 6. Insert new scenes
-      if (plan.scenesToInsert?.length) {
-        await supabase.from('scenes').insert(plan.scenesToInsert.map(s => ({
+      for (const part of chunks(plan.scenesToInsert ?? [])) {
+        chk(await supabase.from('scenes').insert(part.map(s => ({
           id: s.id, day_id: s.dayId, scene_number: s.sceneNumber, int_ext: s.intExt,
           location: s.location, day_night: s.dayNight, description: s.description,
           pages: s.pages, story_day: s.storyDay ?? '', cast_member_ids: s.castMemberIds, sort_order: s.sortOrder,
-        })))
+        }))), 'new scenes')
       }
-      // 7. Update changed scenes
+      // 7. Unlinked SA rows that name a moved scene travel with it (read
+      // before the scenes move; rows linked by scene_id are handled in 9)
+      for (const mv of (plan.saMoves ?? [])) {
+        const { data: exRows } = await supabase
+          .from('day_extras').select('id, scene')
+          .eq('day_id', mv.fromDayId).eq('category', 'extras').is('scene_id', null)
+        const ids = (exRows ?? []).filter(r => String(r.scene ?? '').trim() === mv.sceneNumber).map(r => r.id)
+        if (ids.length) chk(await supabase.from('day_extras').update({ day_id: mv.toDayId }).in('id', ids), 'move SA rows')
+      }
+      // 8. Update changed / moved scenes
       for (const s of (plan.scenesToUpdate ?? [])) {
-        await supabase.from('scenes').update({
+        chk(await supabase.from('scenes').update({
           ...(s.dayId ? { day_id: s.dayId } : {}),
           scene_number: s.sceneNumber, int_ext: s.intExt, location: s.location,
           day_night: s.dayNight, description: s.description, pages: s.pages,
           story_day: s.storyDay ?? '', cast_member_ids: s.castMemberIds,
           ...(s.sortOrder != null ? { sort_order: s.sortOrder } : {}),
-        }).eq('id', s.id)
+        }).eq('id', s.id), 'scene update')
       }
-      // 8. Insert Supporting-Artist extras rows derived from scene SA counts
+      // 9. Insert the unnamed SA-count rows
       if (plan.extrasToInsert?.length) {
-        await supabase.from('day_extras').insert(plan.extrasToInsert.map(e => ({
+        chk(await supabase.from('day_extras').insert(plan.extrasToInsert.map(e => ({
           id: e.id, day_id: e.dayId, category: 'extras', scene_id: e.sceneId ?? null,
           scene: e.scene ?? '', sa_name: e.saName ?? '', total_number: e.totalNumber ?? null,
           description: '', sort_order: e.sortOrder ?? 0,
-        })))
+        }))), 'SA rows')
       }
-      // 8a. Scene moved days → its SA rows (matched by scene-number text on
-      // the old day) move with it, keeping names, links and DooD ids.
-      for (const mv of (plan.saMoves ?? [])) {
-        const { data: exRows } = await supabase
-          .from('day_extras').select('id, scene')
-          .eq('day_id', mv.fromDayId).eq('category', 'extras')
-        const ids = (exRows ?? [])
-          .filter(r => String(r.scene ?? '').trim() === mv.sceneNumber)
-          .map(r => r.id)
-        if (ids.length) {
-          await supabase.from('day_extras').update({ day_id: mv.toDayId }).in('id', ids)
-        }
-      }
-
-      // 8a'. Rows linked by scene_id (breakdown items, any category) follow
-      // their scene to its new day.
-      for (const s of (plan.scenesToUpdate ?? [])) {
+      // 9a. Everything tied to a scene (breakdown items, SA groups, notes)
+      // follows the scene to the day it is on now, and shows its new number.
+      for (const s of [...(plan.scenesToUpdate ?? []), ...(plan.scenesToInsert ?? [])]) {
         if (!s.dayId) continue
-        await supabase.from('day_extras').update({ day_id: s.dayId }).eq('scene_id', s.id).neq('day_id', s.dayId)
+        chk(await supabase.from('day_extras').update({ day_id: s.dayId }).eq('scene_id', s.id).neq('day_id', s.dayId), 'move scene items')
       }
-
-      // 8b. Update changed Supporting-Artist extras rows (blank-name rows only)
+      for (const s of (plan.scenesToUpdate ?? [])) {
+        chk(await supabase.from('day_extras').update({ scene: s.sceneNumber }).eq('scene_id', s.id).eq('category', 'extras').neq('scene', s.sceneNumber), 'relabel SA rows')
+      }
+      // 9b. Update changed SA-count rows
       for (const e of (plan.extrasToUpdate ?? [])) {
-        await supabase.from('day_extras').update({ total_number: e.totalNumber }).eq('id', e.id)
+        chk(await supabase.from('day_extras').update({ total_number: e.totalNumber }).eq('id', e.id), 'SA count')
+      }
+      // 10. Removed days — last, so scenes the PDF moved off them have already
+      // left. What's still on them is kept in Deleted scenes; those scenes need
+      // a day to hang off, so they're parked on Unscheduled first.
+      if (plan.dayIdsToDelete?.length) {
+        const { data: orphans, error: oErr } = await supabase.from('scenes').select('id, deleted_at').in('day_id', plan.dayIdsToDelete)
+        if (oErr) throw new Error(`removed days: ${oErr.message}`)
+        if (orphans?.length) {
+          let parkId = store.shootDays.find(d => d.dayCategory === 'unscheduled' && !plan.dayIdsToDelete.includes(d.id))?.id
+            ?? plan.daysToInsert?.find(d => d.dayCategory === 'unscheduled')?.id
+          if (!parkId) {
+            parkId = crypto.randomUUID()
+            chk(await supabase.from('shoot_days').insert({
+              id: parkId, production_id: prodId, day_number: null, date: null, locations: [], location: null,
+              unit_base: '', is_non_shoot_day: true, notes: '', day_category: 'unscheduled', day_label: 'UNSCHEDULED',
+              sort_order: Math.max(0, ...store.shootDays.map(d => d.sortOrder ?? 0)) + 1000,
+            }), 'unscheduled day')
+          }
+          const ids = orphans.map(o => o.id)
+          await archiveScenesInDb(orphans.filter(o => !o.deleted_at).map(o => o.id), labelById)
+          for (const part of chunks(ids)) {
+            chk(await supabase.from('day_extras').update({ day_id: parkId }).in('scene_id', part), 'park scene items')
+            chk(await supabase.from('scenes').update({ day_id: parkId }).in('id', part), 'park scenes')
+          }
+        }
+        chk(await supabase.from('shoot_days').delete().in('id', plan.dayIdsToDelete), 'remove days')
       }
       await loadAll()
       return { ok: true }
     } catch (err) {
       console.error('[applyScheduleImport]', err)
       await loadAll()
-      return { ok: false, error: err.message }
+      return { ok: false, error: `${err.message} — the import stopped part-way; check the schedule and run it again.` }
     }
   }
 
@@ -1302,6 +1397,12 @@ export function useScheduleStore() {
       }
       for (const u of (plan.sceneUpdates ?? [])) {
         chk(await supabase.from('scenes').update(u.patch).eq('id', u.id), 'scene update')
+      }
+      // Strips the schedule had on a different day from the (shoot-order)
+      // breakdown go to the breakdown's day, with everything tied to them.
+      for (const mv of (plan.sceneMoves ?? [])) {
+        chk(await supabase.from('scenes').update({ day_id: mv.dayId }).eq('id', mv.id), 'move scene')
+        chk(await supabase.from('day_extras').update({ day_id: mv.dayId }).eq('scene_id', mv.id).neq('day_id', mv.dayId), 'move scene items')
       }
       await loadAll()
       return { ok: true }
@@ -1377,7 +1478,7 @@ export function useScheduleStore() {
     addPrepDay, addSplinterDay,
     moveDayUp, moveDayDown, reorderDays,
     executeScheduleMove, resequenceDayNumbers,
-    addScene, deleteScene, updateScene,
+    addScene, deleteScene, restoreScene, purgeDeletedScenes, updateScene,
     moveSceneToDay, moveAllScenes, reorderScenes,
     updateSceneCast,
     addDayExtra, deleteDayExtra, updateDayExtra, addSaRow, addSceneExtra, applyBreakdownImport,

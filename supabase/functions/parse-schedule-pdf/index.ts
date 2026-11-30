@@ -32,7 +32,7 @@ const SceneSchema = z.object({
   intExt:        z.enum(['INT', 'EXT']).describe('INT or EXT. Default INT if unclear.'),
   setName:       z.string().describe('The set/location name in bold, e.g. "THEATRE - STAGE".'),
   description:   z.string().describe('The scene description line.'),
-  dayNight:      z.enum(['MORNING', 'DAY', 'DUSK', 'EVENING', 'NIGHT']).describe('Time of day. Map the printed word; default DAY.'),
+  dayNight:      z.enum(['MORNING', 'DAY', 'DUSK', 'EVENING', 'NIGHT', 'DAWN', 'DFN']).describe('Time of day. Map the printed word (DFN = day for night); default DAY.'),
   storyDay:      z.string().describe('The story-day number printed under the time of day, e.g. "3". Empty if none.'),
   pages:         z.string().describe('Page count as printed, e.g. "4/8", "1 1/8". Empty if none.'),
   castNumbers:   z.array(z.string()).describe('Cast numbers listed after "C:", e.g. ["1","8","10"].'),
@@ -46,6 +46,8 @@ const DaySchema = z.object({
   date:      z.string().describe('ISO date YYYY-MM-DD if known, else empty string.'),
   location:  z.string().describe('Location/venue header that applies to this day, e.g. "TRING PARK SCHOOL". Empty if unknown.'),
   notes:     z.string().describe('Any day-level banner text or notes. Empty if none.'),
+  callTime:  z.string().describe('Unit call time from the day heading ("call 08:00"), as HH:MM. Empty if not printed.'),
+  wrapTime:  z.string().describe('Wrap time from the day heading ("wrap 18:30"), as HH:MM. Empty if not printed.'),
   scenes:    z.array(SceneSchema),
 })
 
@@ -136,6 +138,8 @@ OTHER RULES:
 - A page break / repeated column header / page footer does NOT end a day. Only "End of Day" banners do. Keep going across page breaks.
 - UNSCHEDULED: at an "Unscheduled"/"Scenes Not Scheduled" header, close the current day and open ONE day with type "unscheduled" (no dayNumber, no date). ALL scenes after that header go there even with no End-of-Day banner. Do not drop them.
 - Location headers (e.g. "TRING PARK SCHOOL - Shoot 22 days") apply to following days until the next location header → put the venue in each day's "location".
+- AFTER THE LAST SHOOT DAY: a banner like "END OF PRINCIPAL PHOTOGRAPHY" (or simply the last End-of-Day banner with more scene strips after it) is followed by strips that are not on any shoot day yet — photos, pre-shoots / content shoots, other-unit or overseas shoots (e.g. "NEW YORK SHOOT"). Treat this exactly like UNSCHEDULED: ONE day with type "unscheduled", no dayNumber, no date, and EVERY strip after it is a SCENE in that day's "scenes" (read "Scenes:" → sceneNumber as usual, even when "Day:" or the page count is blank or "-"). Section headings there ("PHOTOS", "NEW YORK SHOOT (3 days)") go in that day's notes. NEVER put scene strips into notes, and never give this section a date or a main type.
+- CALL / WRAP: a day heading like "DAY 26  call 12:00 - wrap 22:30  WED 3 FEB" gives that day's callTime "12:00" and wrapTime "22:30". Copy them as HH:MM; empty if not printed.
 - Ignore "WEEK 1/2" banners and sunrise/sunset lines.
 - "PRE-SHOOT DURING PREP WEEKS" → type "prep". Splinter unit → "splinter". Normal numbered days → "main".
 - "REST DAY" → type "rest" (no scenes), but ONLY if it is a WEEKDAY (Mon–Fri). Skip Saturday/Sunday rest days entirely.
@@ -225,6 +229,8 @@ const geminiResponseSchema = {
           date:      { type: 'string' },
           location:  { type: 'string' },
           notes:     { type: 'string' },
+          callTime:  { type: 'string' },
+          wrapTime:  { type: 'string' },
           scenes: {
             type: 'array',
             items: {
@@ -234,7 +240,7 @@ const geminiResponseSchema = {
                 intExt:        { type: 'string', enum: ['INT', 'EXT'] },
                 setName:       { type: 'string' },
                 description:   { type: 'string' },
-                dayNight:      { type: 'string', enum: ['MORNING', 'DAY', 'DUSK', 'EVENING', 'NIGHT'] },
+                dayNight:      { type: 'string', enum: ['MORNING', 'DAY', 'DUSK', 'EVENING', 'NIGHT', 'DAWN', 'DFN'] },
                 storyDay:      { type: 'string' },
                 pages:         { type: 'string' },
                 castNumbers:   { type: 'array', items: { type: 'string' } },

@@ -65,9 +65,18 @@ export function parseBreakdownItems(items) {
 
   const scenes = []
   let cur = null
+  // A "shoot order" breakdown carries day banners: "Monday, 14 December 2026 -
+  // Shoot Day # 1" … "- End Day # 1 -- Total Pages: 4 2/8". They say which
+  // shoot day each scene is on (null after the last day: photos, pre-shoots…)
+  // and are never items.
+  let shootDay = null, hasDayBanners = false
   for (const line of lines) {
     // Page header ("Breakdown <Title>") and footer ("Printed on… / Page N")
     if (line.y < 60 || line.y > line.pageHeight - 40) continue
+    const whole = line.runs.map(r => r.str).join(' ')
+    const startDay = whole.match(/\bShoot Day #\s*(\d+)/i)
+    if (startDay) { shootDay = parseInt(startDay[1], 10); hasDayBanners = true; continue }
+    if (/\bEnd Day #\s*\d+/i.test(whole)) { shootDay = null; continue }
     const first = line.runs[0]
     if (first.str === 'Scene' && first.x < 50) {
       const at = (lo, hi) => line.runs.filter(r => r.x >= lo && r.x < hi).map(r => r.str).join(' ').trim()
@@ -80,6 +89,7 @@ export function parseBreakdownItems(items) {
         dayNight: mapDayNight(at(505, 550)),
         dayNightRaw: at(505, 550),
         pages: at(550, 9999),
+        shootDay, hasDayBanners,
         descLines: [],
         depts: [],           // [{ heading, items: [] }] in reading order
         cast: [],            // [{ number, name }]
@@ -177,6 +187,12 @@ function splitSaCount(text) {
 const baseNum = n => String(n ?? '').trim().replace(/\s*(pt|cont)\b.*$|\s*pt\d.*$/i, '').trim().toUpperCase()
 // Movie Magic truncates "12 pt 1 of 2" to a bare "12 pt"; "24 pt1" keeps its number
 const isBarePart = n => /\spt$/i.test(String(n ?? '').trim())
+// Movie Magic cuts scene numbers at six characters ("27/28pt" prints "27/28p")
+const sameScene = (printed, onSchedule) => {
+  const a = String(printed ?? '').trim().toUpperCase(), b = String(onSchedule ?? '').trim().toUpperCase()
+  if (!a || !b) return false
+  return baseNum(a) === baseNum(b) || (a.length >= 6 && b.startsWith(a))
+}
 const normSet = s => String(s ?? '').toUpperCase().replace(/[^A-Z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
 function setScore(a, b) {
   const A = normSet(a), B = normSet(b)
@@ -187,7 +203,7 @@ function setScore(a, b) {
   return tb.filter(t => ta.has(t)).length * 10
 }
 
-export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
+export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }, { fixDays = true } = {}) {
   const allScenes = []
   for (const d of shootDays) for (const sc of d.scenes ?? []) allScenes.push({ sc, day: d })
   const used = new Set()
@@ -256,19 +272,27 @@ export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
 
   const dayLabelOf = d => d.dayCategory === 'unscheduled' ? 'Unscheduled'
     : d.dayNumber != null ? `Day ${d.dayNumber}` : (d.dayCategory ? d.dayCategory[0].toUpperCase() + d.dayCategory.slice(1) : 'Day')
+  const onSameDay = (e, p) => p.shootDay != null
+    ? (e.day.dayCategory === 'main' && e.day.dayNumber === p.shootDay)
+    : (p.hasDayBanners && e.day.dayCategory !== 'main')
   const score = (e, p) => setScore(e.sc.location, p.setName)
     + (String(e.sc.sceneNumber).trim().toUpperCase() === p.sceneNumber.toUpperCase() ? 200 : 0)
+    + (onSameDay(e, p) ? 150 : 0)                          // split scenes: the strip on the breakdown's day
     + (e.day.dayCategory === 'unscheduled' ? 0 : 1)        // ties → a scheduled strip first
+  const mainDayByNumber = {}
+  for (const d of shootDays) if (d.dayCategory === 'main' && d.dayNumber != null) mainDayByNumber[d.dayNumber] = d
+  const dayMismatches = []   // breakdown says one day, the schedule has the strip on another
+  const sceneMoves = []      // fixDays: put those strips on the breakdown's day
 
   // Phase 1 — pair each breakdown scene with one schedule strip
   const targets = parsedScenes.map(() => [])
   parsedScenes.forEach((p, i) => {
     const base = baseNum(p.sceneNumber)
-    const cands = allScenes.filter(e => !used.has(e.sc.id) && base && baseNum(e.sc.sceneNumber) === base)
+    const cands = allScenes.filter(e => !used.has(e.sc.id) && base && sameScene(p.sceneNumber, e.sc.sceneNumber))
     if (!cands.length) return
     const best = cands.map(e => ({ e, s: score(e, p) })).sort((a, b) => b.s - a.s)[0].e
     // Several split parts compete for one base number: require a set match
-    if (isBarePart(p.sceneNumber) && partTotals[base] > 1 && cands.length > 1 && setScore(best.sc.location, p.setName) === 0) return
+    if (isBarePart(p.sceneNumber) && partTotals[base] > 1 && cands.length > 1 && setScore(best.sc.location, p.setName) === 0 && !onSameDay(best, p)) return
     used.add(best.sc.id)
     targets[i].push(best)
   })
@@ -278,6 +302,9 @@ export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
     if (used.has(e.sc.id)) continue
     const base = baseNum(e.sc.sceneNumber)
     if (!base) continue
+    // A shoot-order breakdown lists every strip itself, day by day: a strip
+    // it doesn't list gets nothing (it's flagged as not in the breakdown).
+    if (parsedScenes.some(p => p.hasDayBanners)) continue
     const ps = parsedScenes.map((p, i) => ({ p, i })).filter(x => baseNum(x.p.sceneNumber) === base)
     if (!ps.length) continue
     const best = ps.map(x => ({ ...x, s: score(e, x.p) })).sort((a, b) => b.s - a.s)[0]
@@ -294,8 +321,19 @@ export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
 
     let homes   // [{ sceneId, dayId, sceneNumber }]
     if (targets[i].length) {
-      homes = targets[i].map(e => {
+      homes = targets[i].map((e, hi) => {
         replaceSceneIds.push(e.sc.id)
+        // The breakdown is in shoot order: if the schedule has this strip on
+        // a different day, say so — and (fixDays) put it on the breakdown's day.
+        let homeDay = e.day
+        if (hi === 0 && p.shootDay != null && !(e.day.dayCategory === 'main' && e.day.dayNumber === p.shootDay)) {
+          const target = mainDayByNumber[p.shootDay]
+          dayMismatches.push({
+            sceneNumber: e.sc.sceneNumber, setName: p.setName, breakdownDay: p.shootDay,
+            scheduleDay: dayLabelOf(e.day), fixable: !!target,
+          })
+          if (fixDays && target) { sceneMoves.push({ id: e.sc.id, dayId: target.id }); homeDay = target }
+        }
         // Fill blanks only — never overwrite what's been typed on the schedule
         const patch = {}
         if (!e.sc.location && p.setName) patch.location = p.setName
@@ -304,7 +342,7 @@ export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
         if (!e.sc.pages && p.pages) patch.pages = p.pages
         if (!(e.sc.castMemberIds ?? []).length && castIds.length) patch.cast_member_ids = castIds
         if (Object.keys(patch).length) sceneUpdates.push({ id: e.sc.id, patch })
-        return { sceneId: e.sc.id, dayId: e.day.id, sceneNumber: e.sc.sceneNumber, day: e.day }
+        return { sceneId: e.sc.id, dayId: homeDay.id, sceneNumber: e.sc.sceneNumber, day: homeDay }
       })
     } else {
       const sceneId = crypto.randomUUID()
@@ -359,7 +397,7 @@ export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
       key: `${i}`, status: targets[i].length ? 'matched' : 'new',
       sceneNumber: homes[0].sceneNumber, printed: p.sceneNumber, setName: p.setName,
       intExt: p.intExt, dayNight: p.dayNight, storyDay: p.storyDay, pages: p.pages,
-      dayLabel: targets[i].length ? targets[i].map(e => dayLabelOf(e.day)).join(', ') : 'Unscheduled',
+      dayLabel: targets[i].length ? homes.map(h => dayLabelOf(h.day)).join(', ') : 'Unscheduled',
       strips: homes.length, cats: sceneCats, castCount: castIds.length,
     })
   })
@@ -368,7 +406,7 @@ export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
   const catSummary = EXTRAS_CATEGORIES.filter(c => catCounts[c.key]).map(c => ({ ...c, count: catCounts[c.key] }))
 
   return {
-    plan: { castToInsert, dayToInsert, scenesToInsert, sceneUpdates, replaceSceneIds, extrasToInsert, saPlaceholdersToDelete },
+    plan: { castToInsert, dayToInsert, scenesToInsert, sceneUpdates, sceneMoves, replaceSceneIds, extrasToInsert, saPlaceholdersToDelete },
     preview,
     summary: {
       total: parsedScenes.length,
@@ -382,6 +420,7 @@ export function buildBreakdownPlan(parsedScenes, { shootDays, castMembers }) {
       saPlaceholders: saPlaceholdersToDelete.length,
       catSummary,
       notInBreakdown,
+      dayMismatches, movedToBreakdownDay: sceneMoves.length,
     },
   }
 }
