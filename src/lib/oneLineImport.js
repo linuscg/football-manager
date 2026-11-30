@@ -140,8 +140,10 @@ export function parseOneLineItems(items) {
     if (!cur) { if (afterShoot) openUnscheduled(); else { pending.push(t); continue } }
     const bold = l.runs[0].bold
     const isLocation = !bold && l.runs[0].x < 60 && cur.type === 'main' && !cur.location
-      && !/^SUN rise/i.test(t) && !NOT_LOCATION.test(t)
-      && (t.includes('//') || (!/[a-z]/.test(t) && t.split(/\s+/).length <= 5))
+      && !/^SUN rise/i.test(t)
+      // "SET // VENUE // STAGE" is always a location (even "SCHOOL // TBC");
+      // a bare capitals line ("YORK WAY") is one unless it's a banner
+      && (t.includes('//') || (!NOT_LOCATION.test(t) && !/[a-z]/.test(t) && t.split(/\s+/).length <= 5))
     if (isLocation) { cur.location = t; continue }
     if (bold) continue                                       // stage headings ("STAGE 6")
     cur.notes.push(t)
