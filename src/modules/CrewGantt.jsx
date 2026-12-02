@@ -5,6 +5,7 @@ import { useNewStartersStore } from '../store/useNewStartersStore'
 import { getRateCalc, deriveRates } from '../lib/rateCalc'
 import { parseCrewXlsx, parseCrewSheetGrid, buildCrewImportDiff, crewTabOf, crewTabFields, CREW_TAB_LABEL } from '../lib/crewXlsxImport'
 import { parseCSV } from '../lib/csv'
+import { exportEquipmentXLSX, equipmentCategories } from '../lib/exportEquipment'
 import { syncFulltimeBookings } from '../lib/fulltimeBookingSync'
 import { supabase } from '../lib/supabase'
 import CrewXlsxImportModal from './CrewXlsxImportModal'
@@ -1274,6 +1275,65 @@ const ResourceRow = memo(function ResourceRow({
 
 // ─── Main component ───────────────────────────────────────────────────────────
 
+// Pick which equipment categories go into the Excel export. Run of Show and
+// Additional always go on the one sheet, as separate sections.
+function EquipmentExportModal({ production, resources, bookings, shootDays, onClose }) {
+  const cats = useMemo(() => equipmentCategories(resources), [resources])
+  const [picked, setPicked] = useState(() => new Set(cats.map(c => c.category)))
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
+  const toggle = c => setPicked(prev => { const n = new Set(prev); n.has(c) ? n.delete(c) : n.add(c); return n })
+  const count = cats.filter(c => picked.has(c.category)).reduce((n, c) => n + c.ros + c.additional, 0)
+  async function run() {
+    setBusy(true); setErr(null)
+    try {
+      await exportEquipmentXLSX({ production, resources, bookings, shootDays, categories: cats.map(c => c.category).filter(c => picked.has(c)) })
+      onClose()
+    } catch (e) { console.error('[equipment export]', e); setErr(e.message || 'Export failed'); setBusy(false) }
+  }
+  return (
+    <div className="sched-import-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}>
+      <div className="sched-import-modal equip-export-modal">
+        <div className="sched-import-head">
+          <h2 className="sched-import-title">Export equipment to Excel</h2>
+          <button className="sched-import-close" onClick={onClose} aria-label="Close">×</button>
+        </div>
+        <div className="sched-import-body">
+          <div className="sched-import-tip">
+            One sheet with a day-by-day calendar. Run of Show and Additional equipment are separate sections, each with a subtotal. Choose the categories to include.
+          </div>
+          {cats.length === 0 ? (
+            <div className="sched-import-status">No equipment yet.</div>
+          ) : (
+            <>
+              <div className="equip-export-all">
+                <button className="sched-import-link" onClick={() => setPicked(new Set(cats.map(c => c.category)))}>Select all</button>
+                <button className="sched-import-link" onClick={() => setPicked(new Set())}>Clear</button>
+              </div>
+              <div className="equip-export-list">
+                {cats.map(c => (
+                  <label key={c.category} className="equip-export-row">
+                    <input type="checkbox" checked={picked.has(c.category)} onChange={() => toggle(c.category)} />
+                    <span className="equip-export-cat">{c.category}</span>
+                    <span className="equip-export-n">{c.ros > 0 && `${c.ros} run of show`}{c.ros > 0 && c.additional > 0 && ' · '}{c.additional > 0 && `${c.additional} additional`}</span>
+                  </label>
+                ))}
+              </div>
+            </>
+          )}
+          {err && <div className="sched-import-error">{err}</div>}
+        </div>
+        <div className="sched-import-foot">
+          <button className="pm-btn pm-btn--ghost" onClick={onClose}>Cancel</button>
+          <button className="pm-btn pm-btn--primary" disabled={busy || count === 0} onClick={run}>
+            {busy ? 'Exporting…' : `Export ${count} item${count === 1 ? '' : 's'}`}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function CrewGantt({ production, shootDays, mode = 'both', onUpdateProduction, canViewRates = true }) {
   const [activeTab, setActiveTab] = useState(() =>
     localStorage.getItem('fm_gantt_tab') ?? 'crew'
@@ -1286,6 +1346,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
     const saved = localStorage.getItem('fm_gantt_crew_class')
     return saved === 'fulltime' || saved === 'additional' || saved === 'vendor' ? saved : 'fulltime'
   })
+  const [equipExportOpen, setEquipExportOpen] = useState(false)
   const [equipClassTab, setEquipClassTab] = useState(() => {
     const saved = localStorage.getItem('fm_gantt_equip_class')
     return saved === 'ros' || saved === 'additional' ? saved : 'ros'
@@ -2198,6 +2259,12 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
           <button className="pm-btn pm-btn--ghost pm-btn--sm" onClick={downloadTemplate} title="Download CSV template">
             ↓ Template
           </button>
+          {mode === 'equipment' && (
+            <button className="pm-btn pm-btn--ghost pm-btn--sm" onClick={() => setEquipExportOpen(true)}
+              title="Export Run of Show and Additional equipment to one Excel sheet">
+              ↓ Export Excel
+            </button>
+          )}
           <button className="pm-btn pm-btn--ghost pm-btn--sm" onClick={() => importFileRef.current?.click()} title="Import from CSV (crew tracker Excel also accepted)">
             ↑ Import CSV
           </button>
@@ -2213,6 +2280,12 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
               {sheetBusy ? '⟳ Syncing…' : '⟳ Google Sheet'}
             </button>
           )}
+      {equipExportOpen && (
+        <EquipmentExportModal
+          production={production} resources={resources} bookings={bookings} shootDays={shootDays}
+          onClose={() => setEquipExportOpen(false)}
+        />
+      )}
           <input
             ref={importFileRef}
             type="file"
