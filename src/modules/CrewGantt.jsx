@@ -3,7 +3,7 @@ import { useCrewStore } from '../store/useCrewStore'
 import { useCrewPeopleStore } from '../store/useCrewPeopleStore'
 import { useNewStartersStore } from '../store/useNewStartersStore'
 import { getRateCalc, deriveRates } from '../lib/rateCalc'
-import { parseCrewXlsx, parseCrewSheetGrid, buildCrewImportDiff, crewTabOf, crewTabFields, CREW_TAB_LABEL } from '../lib/crewXlsxImport'
+import { parseCrewXlsx, parseCrewSheetGrid, buildCrewImportDiff, crewTabOf, crewTabFields, CREW_TAB_LABEL, CREW_TABS } from '../lib/crewXlsxImport'
 import { parseCSV } from '../lib/csv'
 import { exportEquipmentXLSX, equipmentCategories } from '../lib/exportEquipment'
 import { syncFulltimeBookings } from '../lib/fulltimeBookingSync'
@@ -1344,7 +1344,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
   const [search, setSearch] = useState('')
   const [crewClassTab, setCrewClassTab] = useState(() => {
     const saved = localStorage.getItem('fm_gantt_crew_class')
-    return saved === 'fulltime' || saved === 'additional' || saved === 'vendor' ? saved : 'fulltime'
+    return CREW_TABS.includes(saved) ? saved : 'fulltime'
   })
   const [equipExportOpen, setEquipExportOpen] = useState(false)
   const [equipClassTab, setEquipClassTab] = useState(() => {
@@ -1574,7 +1574,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
   const q = search.trim().toLowerCase()
   const qDigits = q.replace(/\D/g, '')
   const classOf = r => effTab === 'crew' ? crewTabOf(r.crewClass, r.isVendorCrew) : (r.equipClass ?? 'ros')
-  const CLASS_ORDER = effTab === 'crew' ? ['fulltime', 'additional', 'vendor'] : ['ros', 'additional']
+  const CLASS_ORDER = effTab === 'crew' ? CREW_TABS : ['ros', 'additional']
   const CLASS_LABEL = effTab === 'crew'
     ? CREW_TAB_LABEL
     : { ros: 'Run of Show', additional: 'Additional' }
@@ -2185,7 +2185,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
   if (error)   return <div className="gantt-state-msg gantt-state-error">Error: {error}</div>
 
   const typeLabel = effTab === 'crew' ? 'Crew Member' : 'Equipment'
-  const crewClassLabel = classFilter === 'fulltime' ? 'full-time' : classFilter === 'vendor' ? 'vendor' : 'additional'
+  const crewClassLabel = classFilter === 'fulltime' ? 'full-time' : ['vendor', 'finished', 'cast'].includes(classFilter) ? classFilter : 'additional'
   const activePaint = PAINT_MODES.find(m => m.value === paintMode)
 
   return (
@@ -2210,6 +2210,10 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
               onClick={() => switchCrewClassTab('additional')}>Additional</button>
             <button className={`gantt-tab${crewClassTab === 'vendor' ? ' active' : ''}`}
               onClick={() => switchCrewClassTab('vendor')}>Vendor</button>
+            <button className={`gantt-tab${crewClassTab === 'finished' ? ' active' : ''}`}
+              onClick={() => switchCrewClassTab('finished')}>Finished</button>
+            <button className={`gantt-tab${crewClassTab === 'cast' ? ' active' : ''}`}
+              onClick={() => switchCrewClassTab('cast')}>Cast</button>
           </div>
         )}
         {mode === 'equipment' && (
@@ -2585,7 +2589,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
             >
               <div className="gantt-row-menu-name">{rowMenu.name || 'Unnamed'}</div>
               {rowMenu.rowType === 'crew' ? (
-                ['fulltime', 'additional', 'vendor'].filter(t => t !== rowMenu.cls).map(t => (
+                CREW_TABS.filter(t => t !== rowMenu.cls).map(t => (
                   <button
                     key={t}
                     className="gantt-row-menu-item"
@@ -2596,7 +2600,7 @@ export default function CrewGantt({ production, shootDays, mode = 'both', onUpda
                       setRowMenu(null)
                     }}
                   >
-                    Move to {CREW_TAB_LABEL[t]} Crew
+                    Move to {t === 'cast' ? 'Cast' : `${CREW_TAB_LABEL[t]} Crew`}
                   </button>
                 ))
               ) : (

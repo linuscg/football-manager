@@ -207,7 +207,12 @@ const SECTION_MARKERS: Array<[RegExp, string]> = [
   [/^(daily|additional)\s+crew$|^dailies$/i, 'additional'],
   [/^vendor\s+crew$|^vendors?$/i, 'vendor'],
   [/^(full[\s-]?time|contract|weekly)\s+crew$/i, 'fulltime'],
+  // People who have left → the Finished tab.
+  [/^(finished|wrapped|former)(\s+crew)?$/i, 'finished'],
 ]
+// A heading that stays a heading even when its row carries stray details
+// (the CAST row has "c/o Production" in the Email column).
+const HEADING_NAME_RE = /^(cast|stand[\s-]*ins?|doubles)$/i
 const SKIP_DEPT_RE = /^cast\b|stand[\s-]*ins?\b|^doubles\b/i
 const STUNT_PERF_RE = /stunt\s+perf/i
 // Department headings sit in column A on most rows (merged across), in the
@@ -293,7 +298,7 @@ function parsePeople(values: any[][], formulas: any[][], colours?: (string | nul
   const people = []
   let department = ''
   let section = 'fulltime'
-  let skipDept = false, stuntPerf = false
+  let skipDept = false, stuntPerf = false, castDept = false
   for (let r = headerRow + 1; r <= lastRow; r++) {
     // Section marker ("DAILY CREW", "VENDOR CREW") in any column up to Name
     if (!sv(at(r, 'role'))) {
@@ -302,11 +307,13 @@ function parsePeople(values: any[][], formulas: any[][], colours?: (string | nul
         const t = sv(cell(r, c))
         if (t) for (const [re, sec] of SECTION_MARKERS) if (re.test(t)) { marker = sec; break }
       }
-      if (marker) { section = marker; department = ''; skipDept = false; stuntPerf = false; continue }
+      if (marker) { section = marker; department = ''; skipDept = false; stuntPerf = false; castDept = false; continue }
     }
     const setDept = (d: string) => {
       department = d
-      skipDept = section === 'fulltime' && SKIP_DEPT_RE.test(d)
+      // Cast go on their own tab; stand-ins / doubles headings are still skipped
+      castDept = section === 'fulltime' && /^cast$/i.test(d)
+      skipDept = section === 'fulltime' && !castDept && SKIP_DEPT_RE.test(d)
       stuntPerf = section === 'fulltime' && STUNT_PERF_RE.test(d)
     }
     const heading = deptHeading(c => sv(cell(r, c)), col.name ?? 0, col.role ?? 0)
@@ -318,7 +325,7 @@ function parsePeople(values: any[][], formulas: any[][], colours?: (string | nul
     // (agent / contact / shoot-crew flag / dates) — mirrors crewXlsxImport.js
     const hasPersonData = ['email', 'phone', 'agent', 'shootCrew', 'rtwCheck', 'startDate', 'endDate']
       .some(k => { const v = sv(at(r, k)); return v && !/^n\/?a$/i.test(v) })
-    if (!role && !hasPersonData) {
+    if (!role && (!hasPersonData || HEADING_NAME_RE.test(name))) {
       setDept(name)
       continue
     }
@@ -330,7 +337,7 @@ function parsePeople(values: any[][], formulas: any[][], colours?: (string | nul
     }
     people.push({
       name, role, department, row: r,
-      crewClass: section === 'fulltime' && !stuntPerf ? 'fulltime' : 'additional',
+      crewClass: castDept ? 'cast' : section === 'finished' ? 'finished' : section === 'fulltime' && !stuntPerf ? 'fulltime' : 'additional',
       vendor: section === 'vendor',
       email: sv(at(r, 'email')), phone: sv(at(r, 'phone')), agent: sv(at(r, 'agent')),
       weeklyRate: nv(at(r, 'weeklyRate')),
@@ -430,7 +437,8 @@ const RATE_NUM_COLS: Array<[string, string]> = [
 // dryRun → nothing is written; the plan is returned for review.
 // deno-lint-ignore no-explicit-any
 async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: string }, token: string, dryRun: boolean) {
-  const norm = (s: unknown) => String(s ?? '').trim().toLowerCase()
+  // Accents and spacing are ignored, so "André" and "Andre" are one person
+  const norm = (s: unknown) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
   const sheetId = extractSheetId(prod.crew_sheet_url ?? '')
   if (!sheetId) return { production: prod.id, skipped: 'no sheet' }
 
@@ -457,7 +465,7 @@ async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: s
   const plan = {
     production: prod.id,
     sheetPeople: people.length,
-    fieldUpdates: [] as unknown[], tabChanges: [] as unknown[], added: [] as unknown[],
+    fieldUpdates: [] as unknown[], tabChanges: [] as unknown[], added: [] as unknown[], renamed: [] as unknown[],
     bookings: [] as unknown[], duplicateNamesInSheet: dupSheet,
     duplicateNamesInFM: [...crewCount].filter(([k, n]) => n > 1 && byName.has(k)).map(([k]) => byName.get(k).name),
     inFMNotInSheet: (allCrew ?? []).filter((r: { name: string; sheet_synced: boolean }) => !counts.has(norm(r.name))).map((r: { name: string; sheet_synced: boolean; crew_class: string }) => ({ name: r.name, synced: r.sheet_synced, tab: r.crew_class })),
@@ -470,7 +478,48 @@ async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: s
     plan.errors.push({ layout: `Only found ${synced.length - missing} of ${synced.length} sheet-linked people. The sheet layout may have changed, so nothing was synced.` })
     if (!dryRun) { console.error('[crew-sheet-sync] layout guard', prod.id, missing, synced.length); return plan }
   }
-  const tabOf = (cls: string, vendor: boolean) => cls === 'fulltime' ? 'fulltime' : vendor ? 'vendor' : 'additional'
+  const tabOf = (cls: string, vendor: boolean) => cls === 'fulltime' || cls === 'finished' || cls === 'cast' ? cls : vendor ? 'vendor' : 'additional'
+
+  // ── Renames ──
+  // A name corrected on the sheet ("Toby Robinson" → "Toby Robson") must not
+  // create a second person. A sheet name FM doesn't have is matched to the one
+  // sheet-linked FM row that has dropped off the sheet and shares its email,
+  // or (same department) has a near-identical name. That row is renamed.
+  {
+    const emailOf = (v: unknown) => { const e = String(v ?? '').trim().toLowerCase(); return e.includes('@') ? e.split(/\s/)[0] : '' }
+    const lev = (a: string, b: string) => {
+      const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)])
+      for (let j = 1; j <= b.length; j++) d[0][j] = j
+      for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+      return d[a.length][b.length]
+    }
+    const close = (a: string, b: string) => a.startsWith(b + ' ') || b.startsWith(a + ' ') || (Math.min(a.length, b.length) >= 6 && lev(a, b) <= 2)
+    // deno-lint-ignore no-explicit-any
+    const orphans = (allCrew ?? []).filter((r: any) => (r.sheet_synced || r.sheet_pending) && !counts.has(norm(r.name)) && crewCount.get(norm(r.name)) === 1)
+    const claimed = new Set<string>()
+    for (const [key, p] of byName) {
+      if (crewCount.has(key)) continue
+      const pe = emailOf(p.email), pd = norm(p.department)
+      // deno-lint-ignore no-explicit-any
+      const free = orphans.filter((r: any) => !claimed.has(r.id))
+      // deno-lint-ignore no-explicit-any
+      let hits = pe ? free.filter((r: any) => emailOf(r.contact_email) === pe) : []
+      // deno-lint-ignore no-explicit-any
+      if (!hits.length) hits = free.filter((r: any) => norm(r.department) === pd && close(norm(r.name), key))
+      if (hits.length !== 1) continue
+      const r = hits[0]
+      claimed.add(r.id)
+      plan.renamed.push({ from: r.name, to: p.name })
+      if (!dryRun) {
+        const { error } = await adminC.from('resources').update({ name: p.name }).eq('id', r.id)
+        if (error) { plan.errors.push({ rename: r.name, error: error.message }); continue }
+      }
+      crewCount.delete(norm(r.name))
+      r.name = p.name
+      crewCount.set(key, 1)
+    }
+  }
 
   // ── Fields + tab on synced rows; tab on pending rows ──
   for (const r of allCrew ?? []) {
@@ -565,7 +614,7 @@ async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: s
   for (const [k, id] of newIds) eligible.set(k, { id, synced: false })
   // Full-time crew's days are NOT taken from the sheet yet: the sheet is only
   // marked a few weeks ahead for them, so it can't be trusted as complete.
-  const targets = [...byName].filter(([k, p]) => eligible.has(k) && p.dayWindow && (FULLTIME_DAYS_FROM_SHEET || p.crewClass !== 'fulltime'))
+  const targets = [...byName].filter(([k, p]) => eligible.has(k) && p.dayWindow && (FULLTIME_DAYS_FROM_SHEET || p.crewClass !== 'fulltime') && p.crewClass !== 'cast')
   if (targets.length) {
     const [from, to] = targets[0][1].dayWindow
     const ids = targets.map(([k]) => eligible.get(k)!.id)

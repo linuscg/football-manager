@@ -170,7 +170,12 @@ export const SECTION_MARKERS = [
   [/^(daily|additional)\s+crew$|^dailies$/i,      'additional'],
   [/^vendor\s+crew$|^vendors?$/i,                 'vendor'],
   [/^(full[\s-]?time|contract|weekly)\s+crew$/i,  'fulltime'],
+  // People who have left → the Finished tab.
+  [/^(finished|wrapped|former)(\s+crew)?$/i,       'finished'],
 ]
+// A heading that stays a heading even when its row carries stray details
+// (the CAST row has "c/o Production" in the Email column).
+const HEADING_NAME_RE = /^(cast|stand[\s-]*ins?|doubles)$/i
 export const SKIP_DEPT_RE  = /^cast\b|stand[\s-]*ins?\b|^doubles\b/i
 export const STUNT_PERF_RE = /stunt\s+perf/i
 
@@ -215,17 +220,19 @@ function parseGrid(cell, lastRow, lastCol) {
   let department = ''
   let section = 'fulltime'     // until a DAILY CREW / VENDOR CREW marker
   let skipDept = false         // inside CAST / STAND INS
+  let castDept = false         // inside CAST → Cast tab
   let stuntPerf = false        // inside STUNT PERFORMERS (→ Additional)
 
   for (let r = headerRow + 1; r <= lastRow; r++) {
     const marker = col.name !== undefined ? sectionMarkerAt(cell, r, col.name) : null
     if (marker && !strVal(at(r, 'role'))) {
-      section = marker; department = ''; skipDept = false; stuntPerf = false
+      section = marker; department = ''; skipDept = false; stuntPerf = false; castDept = false
       continue
     }
     const setDept = d => {
       department = d
-      skipDept  = section === 'fulltime' && SKIP_DEPT_RE.test(d)
+      castDept  = section === 'fulltime' && /^cast$/i.test(d)
+      skipDept  = section === 'fulltime' && !castDept && SKIP_DEPT_RE.test(d)
       stuntPerf = section === 'fulltime' && STUNT_PERF_RE.test(d)
     }
     const heading = deptHeading(c => strVal(cell(r, c)), col.name ?? 0, col.role ?? 0)
@@ -238,12 +245,12 @@ function parseGrid(cell, lastRow, lastCol) {
     // "TBC SECURITY #1" with a start date, or a person whose role is blank.
     const hasPersonData = ['email', 'phone', 'agent', 'shootCrew', 'rtwCheck', 'startDate', 'endDate']
       .some(k => strVal(at(r, k)) && !/^n\/?a$/i.test(strVal(at(r, k))))
-    if (!role && !hasPersonData) {
+    if (!role && (!hasPersonData || HEADING_NAME_RE.test(name))) {
       setDept(name)
       continue
     }
     if (skipDept) continue
-    const crewClass = section === 'fulltime' && !stuntPerf ? 'fulltime' : 'additional'
+    const crewClass = castDept ? 'cast' : section === 'finished' ? 'finished' : section === 'fulltime' && !stuntPerf ? 'fulltime' : 'additional'
     people.push({
       name,
       role,
@@ -336,18 +343,19 @@ const DIFF_FIELDS = [
   { key: 'rtwCheck',        res: 'rtwCheck',        label: 'RTW Check' },
 ]
 
-const normName = s => String(s ?? '').trim().toLowerCase()
+const normName = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
 
 // Crew tab = crew_class + is_vendor_crew. Vendor crew are additional crew
 // (booked by the day — catering, call sheet and timesheets treat them so)
 // shown on their own tab.
-export const CREW_TAB_LABEL = { fulltime: 'Full-Time', additional: 'Additional', vendor: 'Vendor' }
+export const CREW_TAB_LABEL = { fulltime: 'Full-Time', additional: 'Additional', vendor: 'Vendor', finished: 'Finished', cast: 'Cast' }
+export const CREW_TABS = ['fulltime', 'additional', 'vendor', 'finished', 'cast']
 export function crewTabOf(crewClass, isVendor) {
-  if ((crewClass ?? 'additional') === 'fulltime') return 'fulltime'
+  if (crewClass === 'fulltime' || crewClass === 'finished' || crewClass === 'cast') return crewClass
   return isVendor ? 'vendor' : 'additional'
 }
 export function crewTabFields(tab) {
-  return tab === 'fulltime' ? { crewClass: 'fulltime', isVendorCrew: false }
+  return tab === 'fulltime' || tab === 'finished' || tab === 'cast' ? { crewClass: tab, isVendorCrew: false }
        : tab === 'vendor'   ? { crewClass: 'additional', isVendorCrew: true }
        : { crewClass: 'additional', isVendorCrew: false }
 }
