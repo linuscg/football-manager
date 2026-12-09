@@ -31,6 +31,7 @@ export const PERMISSION_TABS = [
       { id: 'equip-db',  label: 'Equipment Database' },
       { id: 'cast-cal',  label: 'Cast Calendar'      },
       { id: 'sas',       label: 'Supporting Artists' },
+      { id: 'stunts-cal', label: 'Stunts Calendar'   },
     ],
   },
   {

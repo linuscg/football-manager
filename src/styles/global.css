@@ -11533,6 +11533,21 @@ textarea.crewd-notes:focus { background: #fff; }
 }
 .scene-drag-handle:hover { color: #6366f1; }
 
+/* ── Stunts Calendar ────────────────────────────────────────────────────────── */
+.stc-banner { border-radius: 8px; padding: 9px 12px; font-size: 12.5px; margin-bottom: 12px; border: 1px solid; }
+.stc-banner--warn { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
+.stc-banner--ok   { background: #f0fdf4; border-color: #86efac; color: #166534; }
+.stc-banner--note { background: #fffbeb; border-color: #fcd34d; color: #92400e; }
+.stc-banner-sub { margin-top: 3px; font-size: 11.5px; opacity: 0.8; }
+.stc-cell--warn { box-shadow: inset 0 0 0 2px #fca5a5; }
+.stc-coord { display: inline-block; font-size: 10px; font-weight: 700; border-radius: 4px; padding: 0 5px; margin-top: 3px; }
+.stc-coord--ok   { background: #dcfce7; color: #15803d; }
+.stc-coord--miss { background: #dc2626; color: #fff; }
+.sa-day-head .stc-coord { font-size: 11px; padding: 1px 7px; margin-top: 0; }
+.stc-stunts { margin: 4px 0 0; padding-left: 13px; font-size: 10px; line-height: 1.3; color: #4b5563; }
+.stc-stunts--list { font-size: 12.5px; line-height: 1.5; padding: 0 12px 10px 30px; margin: 0; }
+.stc-none { padding: 10px 12px; font-size: 12.5px; color: #9ca3af; }
+
 /* ── Cast Calendar ──────────────────────────────────────────────────────────── */
 .cc-chips { display: flex; flex-wrap: wrap; gap: 2px; margin-top: 2px; }
 .cc-chip {

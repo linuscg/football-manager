@@ -37,6 +37,7 @@ import TransportDrivers      from './modules/TransportDrivers'
 import TransportLocations    from './modules/TransportLocations'
 import SupportingArtists     from './modules/SupportingArtists'
 import CastCalendar          from './modules/CastCalendar'
+import StuntsCalendar        from './modules/StuntsCalendar'
 import DPR                   from './modules/DPR'
 import WrapReport            from './modules/WrapReport'
 import DiaryBoard            from './modules/DiaryBoard'
@@ -92,10 +93,12 @@ const FM_NAV = [
   { id: 'equip-db',  num: '05', label: 'Equipment Database' },
   { id: 'cast-cal',  num: '06', label: 'Cast Calendar'      },
   { id: 'sas',       num: '07', label: 'Supporting Artists' },
+  { id: 'stunts-cal', num: '08', label: 'Stunts Calendar'   },
 ]
 
 const FM_MODULE_SUB = {
   'cast-cal': 'Cast working days, firsts & lasts',
+  'stunts-cal': 'Stunt performers, coordinator check & stunt notes',
   sas: 'SA calendar, totals & Day-out-of-Days',
   schedule:  'Shooting board',
   crew:      'Equipment booking gantt',
@@ -874,6 +877,9 @@ function AppShell({ session, signOut }) {
             )}
             {effTopTab === 'fm' && effModule === 'cast-cal' && (
               <CastCalendar store={store} />
+            )}
+            {effTopTab === 'fm' && effModule === 'stunts-cal' && (
+              <StuntsCalendar store={store} />
             )}
             {effTopTab === 'fm' && effModule === 'sas' && (
               <SupportingArtists store={store} actions={scheduleActions} />
