@@ -54,6 +54,7 @@ function mapResource(row) {
     shootCrew:       row.shoot_crew        ?? '',
     rtwCheck:        row.rtw_check         ?? '',
     sheetSynced:     row.sheet_synced      ?? false,
+    sheetCatering:   row.sheet_catering    ?? null,   // X days from the crew sheet (read-only)
     sheetPending:    row.sheet_pending     ?? false,
   }
 }

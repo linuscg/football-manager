@@ -1,4 +1,5 @@
 import { useState, useMemo } from 'react'
+import { sheetCatered, sheetAllowance } from '../lib/sheetCatering'
 import { useFullCrewList } from '../store/useFullCrewList'
 import { useCrewStore }         from '../store/useCrewStore'
 import { useBackpageStore }     from '../store/useBackpageStore'
@@ -58,6 +59,7 @@ export default function CateringNumbers({ store }) {
   , [shootDays])
 
   // Per-day counts
+  const resById = useMemo(() => new Map(resources.map(r => [r.id, r])), [resources])
   const rows = useMemo(() => allDays.map(day => {
 
     // Working-but-not-catered days ("O" in the crew sheet)
@@ -69,7 +71,8 @@ export default function CateringNumbers({ store }) {
     // 1. Fulltime crew — minus those excluded or not catered on this day
     const ftCount = ftcMembers.filter(m => {
       const ov = getMemberOverride(day.id, m.id)
-      return !ov?.exclude && !noCatering.has(m.id)
+      // On the crew sheet → counted only with an X that day
+      return !ov?.exclude && (sheetCatered(resById.get(m.id), day.date) ?? !noCatering.has(m.id))
     }).length
 
     // 2. Additional crew — active bookings on this day, not already fulltime
@@ -87,6 +90,20 @@ export default function CateringNumbers({ store }) {
     )
     const addCount = additionalIds.size
 
+    // Catering Allowance — working with an "O" (no meal). Shown for
+    // information only: never part of the total or the estimate.
+    const allowIds = new Set(
+      ftcMembers.filter(m => sheetAllowance(resById.get(m.id), day.date) ?? noCatering.has(m.id)).map(m => m.id)
+    )
+    for (const b of bookings) {
+      if (b.date !== day.date || b.catering !== false) continue
+      if (!(b.status === 'booked' || b.status === 'hold')) continue
+      if (!(day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)) continue
+      const r = resById.get(b.resourceId)
+      if (r && r.type === 'crew' && r.crewClass === 'additional' && !ftIds.has(r.id)) allowIds.add(r.id)
+    }
+    const allowance = allowIds.size
+
     // 3. Cast — unique cast IDs from scenes on this day
     const sceneCastIds = new Set(
       (day.scenes ?? []).flatMap(s => s.castMemberIds ?? [])
@@ -103,8 +120,8 @@ export default function CateringNumbers({ store }) {
     const adjusted  = roundUp5(total * 1.12)
     const collected = catRecords.filter(r => r.dayId === day.id && r.collected).length
 
-    return { day, ftCount, addCount, castCount, saCount, addl, total, adjusted, collected }
-  }), [allDays, ftcMembers, bookings, resources, castMembers, getMemberOverride, additionals, catRecords])
+    return { day, ftCount, addCount, castCount, saCount, addl, total, adjusted, collected, allowance }
+  }), [allDays, ftcMembers, bookings, resources, castMembers, getMemberOverride, additionals, catRecords, resById])
 
   // Column totals
   const totals = useMemo(() => rows.reduce((acc, r) => ({
@@ -116,7 +133,8 @@ export default function CateringNumbers({ store }) {
     total:     acc.total     + r.total,
     adjusted:  acc.adjusted  + r.adjusted,
     collected: acc.collected + r.collected,
-  }), { ft: 0, add: 0, cast: 0, sa: 0, addl: 0, total: 0, adjusted: 0, collected: 0 }), [rows])
+    allowance: acc.allowance + r.allowance,
+  }), { allowance: 0, ft: 0, add: 0, cast: 0, sa: 0, addl: 0, total: 0, adjusted: 0, collected: 0 }), [rows])
 
   if (allDays.length === 0) {
     return (
@@ -143,10 +161,11 @@ export default function CateringNumbers({ store }) {
               <th className="catn-th catn-th--num catn-th--total">Total</th>
               <th className="catn-th catn-th--num catn-th--adj" title="Total × 112%, rounded up to nearest 5">Catering Estimate</th>
               <th className="catn-th catn-th--num catn-th--collected" title="Lunches collected on this day (from Catering List)">Total Collected</th>
+              <th className="catn-th catn-th--num catn-th--allow" title="Crew marked “O” on the crew tracker: working, catering allowance instead of a meal. Not included in the Total or the Catering Estimate.">Catering Allowance</th>
             </tr>
           </thead>
           <tbody>
-            {rows.map(({ day, ftCount, addCount, castCount, saCount, addl, total, adjusted, collected }) => {
+            {rows.map(({ day, ftCount, addCount, castCount, saCount, addl, total, adjusted, collected, allowance }) => {
               const { primary, sub } = dayLabel(day)
               return (
                 <tr key={day.id} className={`catn-row catn-row--${day.dayCategory}`}>
@@ -174,6 +193,7 @@ export default function CateringNumbers({ store }) {
                   <td className="catn-td catn-td--num catn-td--total">{total}</td>
                   <td className="catn-td catn-td--num catn-td--adj">{adjusted}</td>
                   <td className="catn-td catn-td--num catn-td--collected">{collected > 0 ? collected : <span className="catn-zero">—</span>}</td>
+                  <td className="catn-td catn-td--num catn-td--allow">{allowance > 0 ? allowance : <span className="catn-zero">—</span>}</td>
                 </tr>
               )
             })}
@@ -189,6 +209,7 @@ export default function CateringNumbers({ store }) {
               <td className="catn-td catn-td--num catn-td--foot catn-td--total">{totals.total}</td>
               <td className="catn-td catn-td--num catn-td--foot catn-td--adj">{totals.adjusted}</td>
               <td className="catn-td catn-td--num catn-td--foot catn-td--collected">{totals.collected}</td>
+              <td className="catn-td catn-td--num catn-td--foot catn-td--allow">{totals.allowance}</td>
             </tr>
           </tfoot>
         </table>

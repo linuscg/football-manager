@@ -603,6 +603,43 @@ async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: s
     if (Object.keys(rrec).length > 2) await adminC.from('resource_rates').insert(rrec)
   }
 
+  // ── Full-time catering days ──
+  // The X marks are what catering goes by: each full-timer's X dates are kept
+  // on resources.sheet_catering, and the catering pages count / list them only
+  // on those days. Read separately so a missing column never stops the sync.
+  {
+    const { data: scRows, error: scErr } = await adminC.from('resources')
+      .select('id, sheet_catering').eq('production_id', prod.id).eq('type', 'crew')
+    if (scErr) plan.errors.push({ sheetCatering: scErr.message })
+    else {
+      // jsonb reorders keys, so compare on a fixed shape
+      // deno-lint-ignore no-explicit-any
+      const sig = (v: any) => v ? `${v.from}|${v.to}|${(v.days ?? []).join(',')}|${(v.allowance ?? []).join(',')}` : ''
+      const have = new Map((scRows ?? []).map((r: { id: string; sheet_catering: unknown }) => [r.id, sig(r.sheet_catering)]))
+      let wrote = 0
+      for (const r of allCrew ?? []) {
+        if (!r.sheet_synced && !r.sheet_pending) continue
+        if (crewCount.get(norm(r.name)) !== 1) continue
+        const p = byName.get(norm(r.name))
+        // Off the sheet, or no longer full-time → the sheet says nothing
+        const want = p && p.crewClass === 'fulltime' && p.dayWindow
+          ? {
+            from: p.dayWindow[0], to: p.dayWindow[1],
+            days: Object.entries(p.marks as Record<string, Mark>).filter(([, m]) => m.catering).map(([d]) => d).sort(),
+            // O = working, catering allowance instead of a meal
+            allowance: Object.entries(p.marks as Record<string, Mark>).filter(([, m]) => !m.catering).map(([d]) => d).sort(),
+          }
+          : null
+        if (sig(want) === have.get(r.id)) continue
+        wrote++
+        if (dryRun) continue
+        const { error } = await adminC.from('resources').update({ sheet_catering: want }).eq('id', r.id)
+        if (error) { plan.errors.push({ sheetCatering: r.name, error: error.message }); break }
+      }
+      Object.assign(plan, { cateringDaysUpdated: wrote })
+    }
+  }
+
   // ── Days ──
   // deno-lint-ignore no-explicit-any
   const eligible = new Map<string, { id: string; synced: boolean }>()
@@ -612,9 +649,11 @@ async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: s
     eligible.set(norm(r.name), { id: r.id, synced: !!r.sheet_synced })
   }
   for (const [k, id] of newIds) eligible.set(k, { id, synced: false })
-  // Full-time crew's days are NOT taken from the sheet yet: the sheet is only
-  // marked a few weeks ahead for them, so it can't be trusted as complete.
-  const targets = [...byName].filter(([k, p]) => eligible.has(k) && p.dayWindow && (FULLTIME_DAYS_FROM_SHEET || p.crewClass !== 'fulltime') && p.crewClass !== 'cast')
+  // Full-time crew's DAYS are not taken from the sheet: it is only marked a
+  // few weeks ahead for them, so it can't be trusted as complete. Their X / O
+  // marks still set catering on the days they are already booked in FM.
+  const cateringOnly = (p: { crewClass: string }) => p.crewClass === 'fulltime' && !FULLTIME_DAYS_FROM_SHEET
+  const targets = [...byName].filter(([k, p]) => eligible.has(k) && p.dayWindow && p.crewClass !== 'cast')
   if (targets.length) {
     const [from, to] = targets[0][1].dayWindow
     const ids = targets.map(([k]) => eligible.get(k)!.id)
@@ -643,6 +682,17 @@ async function syncProduction(adminC: any, prod: { id: string; crew_sheet_url: s
       const byDate = new Map<string, typeof mine>()
       for (const b of mine) { const l = byDate.get(b.booking_date) ?? []; l.push(b); byDate.set(b.booking_date, l) }
       const add: string[] = [], change: string[] = [], remove: string[] = []
+      if (cateringOnly(p)) {
+        // Never adds, removes or re-statuses a full-timer's day: catering only
+        for (const [d, m] of Object.entries(marks)) {
+          const b = (byDate.get(d) ?? [])[0]
+          if (!b || b.status === 'unavailable' || (b.catering !== false) === m.catering) continue
+          updates.push({ id: b.id, status: b.status, catering: m.catering })
+          change.push(`${d}: catering ${m.catering ? 'on (X)' : 'off (O)'}`)
+        }
+        if (change.length) plan.bookings.push({ name: p.name, tab: 'fulltime', add: 0, change: change.length, remove: 0, addSample: [], changeSample: change.slice(0, 6), removeSample: [] })
+        continue
+      }
       for (const [d, m] of Object.entries(marks)) {
         const have = byDate.get(d) ?? []
         // A per-unit (shoot day) booking already covers this date: leave it be

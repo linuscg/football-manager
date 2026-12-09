@@ -1,4 +1,5 @@
 import { useState, useMemo, useCallback, useEffect } from 'react'
+import { sheetCatered, sheetAllowance } from '../lib/sheetCatering'
 import { useFullCrewList } from '../store/useFullCrewList'
 import { useCrewStore }         from '../store/useCrewStore'
 import { useBackpageStore }     from '../store/useBackpageStore'
@@ -46,6 +47,17 @@ const TYPE_CLS = {
   cast:       'cat-badge--cast',
   sa:         'cat-badge--sa',
   adhoc:      'cat-badge--adhoc',
+}
+
+// Column sorting for the list. Type runs Fulltime → Additional → Cast → SA → Ad-hoc.
+const TYPE_ORDER = ['fulltime', 'additional', 'cast', 'sa', 'adhoc']
+const SORT_KEYS  = ['name', 'dept', 'role', 'type']
+function loadSort() {
+  try {
+    const v = JSON.parse(localStorage.getItem('fm_catering_sort') ?? 'null')
+    if (v && SORT_KEYS.includes(v.key) && (v.dir === 1 || v.dir === -1)) return v
+  } catch { /* fall through to the default */ }
+  return { key: 'name', dir: 1 }
 }
 
 // Deterministic per-SA person uuid: the SA group row's uuid with its last 4 hex
@@ -168,6 +180,12 @@ export default function Catering({ store }) {
   // ── Search + add adhoc UI ───────────────────────────────────────────────────
 
   const [search,       setSearch]       = useState('')
+  const [sort,         setSort]         = useState(loadSort)
+  const toggleSort = key => setSort(prev => {
+    const next = prev.key === key ? { key, dir: -prev.dir } : { key, dir: 1 }
+    localStorage.setItem('fm_catering_sort', JSON.stringify(next))
+    return next
+  })
   const [showAddInput, setShowAddInput] = useState(false)
   const [addingName,   setAddingName]   = useState('')
   const [addingRole,   setAddingRole]   = useState('')
@@ -185,6 +203,7 @@ export default function Catering({ store }) {
   const persons = useMemo(() => {
     if (!day) return []
     const list = []
+    const resById = new Map(resources.map(r => [r.id, r]))
 
     // Working-but-not-catered days ("O" in the crew sheet) → not entitled
     // unless the Backpage lunch override says otherwise.
@@ -193,11 +212,20 @@ export default function Catering({ store }) {
         (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)).map(b => b.resourceId)
     )
 
-    // 1. Fulltime crew
+    // 1. Fulltime crew — on the crew sheet, only those with an X on this day.
+    // Someone without an X still shows if they were given a lunch override,
+    // collected a lunch or have a note, so nothing recorded disappears.
     for (const m of ftcMembers) {
       const rec      = getRecord(day.id, m.id)
-      const entitled = getMemberOverride(day.id, m.id)?.lunch ?? !noCatering.has(m.id)
+      const lunchOv  = getMemberOverride(day.id, m.id)?.lunch
+      const onSheet  = sheetCatered(resById.get(m.id), day.date)
+      // O on the sheet → listed under Catering Allowance, never counted
+      const allowance = !lunchOv && !rec?.collected &&
+        (sheetAllowance(resById.get(m.id), day.date) ?? noCatering.has(m.id))
+      if (onSheet === false && !allowance && !lunchOv && !rec?.collected && !rec?.note) continue
+      const entitled = lunchOv ?? onSheet ?? !noCatering.has(m.id)
       list.push({
+        allowance,
         key:         `ft-${m.id}`,
         id:          m.id,
         name:        m.name,
@@ -225,6 +253,7 @@ export default function Catering({ store }) {
       const rec      = getRecord(day.id, resource.id)
       const entitled = getMemberOverride(day.id, resource.id)?.lunch ?? (booking.catering !== false)
       list.push({
+        allowance:   !entitled && booking.catering === false && !rec?.collected,
         key:         `add-${resource.id}`,
         id:          resource.id,
         name:        resource.name,
@@ -322,15 +351,30 @@ export default function Catering({ store }) {
 
   // ── Search filter ───────────────────────────────────────────────────────────
 
+  // People on an O day sit in their own "Catering Allowance" block under the list
+  const allowancePersons = useMemo(() => persons.filter(p => p.allowance), [persons])
+
   const filtered = useMemo(() => {
-    if (!search.trim()) return persons
-    const q = search.toLowerCase()
-    return persons.filter(p =>
+    const q = search.trim().toLowerCase()
+    const main = persons.filter(p => !p.allowance)
+    const list = !q ? main : main.filter(p =>
       p.name.toLowerCase().includes(q) ||
       p.role.toLowerCase().includes(q) ||
       p.dept.toLowerCase().includes(q)
     )
-  }, [persons, search])
+    // `persons` is already in the default order (names A–Z, SAs last), and
+    // the sort is stable, so that order breaks ties within a type/dept/role.
+    if (sort.key === 'name' && sort.dir === 1) return list
+    const text = (a, b, k) => {
+      // blanks always sink to the bottom, whichever way the column is sorted
+      if (!a[k] || !b[k]) return (!a[k] - !b[k]) * sort.dir
+      return a[k].localeCompare(b[k], undefined, { numeric: true, sensitivity: 'base' })
+    }
+    const cmp = sort.key === 'type'
+      ? (a, b) => TYPE_ORDER.indexOf(a.type) - TYPE_ORDER.indexOf(b.type)
+      : (a, b) => text(a, b, sort.key)
+    return [...list].sort((a, b) => cmp(a, b) * sort.dir)
+  }, [persons, search, sort])
 
   // ── Stats ───────────────────────────────────────────────────────────────────
 
@@ -344,7 +388,9 @@ export default function Catering({ store }) {
     const ftIds   = new Set(ftcMembers.map(m => m.id))
     const onDay   = b => b.date === day.date && (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)
     const noCatering = new Set(bookings.filter(b => onDay(b) && b.catering === false).map(b => b.resourceId))
-    const ftCount = ftcMembers.filter(m => !getMemberOverride(day.id, m.id)?.exclude && !noCatering.has(m.id)).length
+    const resById = new Map(resources.map(r => [r.id, r]))
+    const ftCount = ftcMembers.filter(m => !getMemberOverride(day.id, m.id)?.exclude &&
+      (sheetCatered(resById.get(m.id), day.date) ?? !noCatering.has(m.id))).length
     const addCount = new Set(
       bookings
         .filter(b =>
@@ -735,17 +781,25 @@ ${notCollected.length > 0 ? `
       {/* ── Column headers ────────────────────────────────────────────────── */}
       <div className="cat-list-head">
         <div className="cat-col-check" />
-        <div className="cat-col-name">Name</div>
-        <div className="cat-col-dept">Dept</div>
-        <div className="cat-col-role">Role</div>
-        <div className="cat-col-type">Type</div>
+        {[['name', 'Name'], ['dept', 'Dept'], ['role', 'Role'], ['type', 'Type']].map(([key, label]) => (
+          <div key={key} className={`cat-col-${key}`}>
+            <button
+              type="button"
+              className={`cat-sort-btn${sort.key === key ? ' cat-sort-btn--on' : ''}`}
+              onClick={() => toggleSort(key)}
+              title={`Sort by ${label.toLowerCase()}`}
+            >
+              {label}<span className="cat-sort-arrow">{sort.key === key ? (sort.dir === 1 ? '▲' : '▼') : '↕'}</span>
+            </button>
+          </div>
+        ))}
         <div className="cat-col-note">Note</div>
         <div className="cat-col-del" />
       </div>
 
       {/* ── Person list ───────────────────────────────────────────────────── */}
       <div className="cat-list">
-        {filtered.length === 0 && (
+        {filtered.length === 0 && allowancePersons.length === 0 && (
           <div className="cat-list-empty">
             {search ? 'No results for that search.' : 'No crew on this day yet.'}
           </div>
@@ -759,6 +813,26 @@ ${notCollected.length > 0 ? `
             onDelete={handleDelete}
           />
         ))}
+
+        {allowancePersons.length > 0 && (
+          <div className="cat-allow">
+            <div className="cat-allow-head">
+              Catering Allowance <span className="cat-allow-count">{allowancePersons.length}</span>
+              <span className="cat-allow-sub">marked “O” on the crew tracker — not counted in the catering numbers</span>
+            </div>
+            {allowancePersons.map(p => (
+              <div key={p.key} className="cat-row cat-row--allow">
+                <div />
+                <div className="cat-name-block"><span className="cat-name">{p.name}</span></div>
+                <span className="cat-dept">{p.dept || '—'}</span>
+                <span className="cat-role">{p.role || '—'}</span>
+                <span className={`cat-badge ${TYPE_CLS[p.type] ?? ''}`}>{TYPE_LABEL[p.type] ?? p.type}</span>
+                <span className="cat-allow-note">{p.note}</span>
+                <div className="cat-del-spacer" />
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* ── Report strip ──────────────────────────────────────────────────── */}
