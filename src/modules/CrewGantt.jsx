@@ -766,7 +766,7 @@ function CrewDetailCells({ resource, rates, onUpdate, onCommitEmail, onCommitPho
           className="crewd-select"
           value={resource.setStatus ?? 'on'}
           onChange={e => onUpdate(resource.id, 'setStatus', e.target.value)}
-          title="Works on set or off set (splits the Daily Info additional-crew list)"
+          title="Works on set or off set. Off Set people are never counted for catering, and are split out on the Daily Info additional-crew list."
         >
           <option value="on">On Set</option>
           <option value="off">Off Set</option>

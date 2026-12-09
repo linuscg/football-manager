@@ -1,5 +1,5 @@
 import { useState, useMemo, useCallback, useEffect } from 'react'
-import { sheetCatered, sheetAllowance } from '../lib/sheetCatering'
+import { sheetCatered, sheetAllowance, isOffSet } from '../lib/sheetCatering'
 import { useFullCrewList } from '../store/useFullCrewList'
 import { useCrewStore }         from '../store/useCrewStore'
 import { useBackpageStore }     from '../store/useBackpageStore'
@@ -218,7 +218,9 @@ export default function Catering({ store }) {
     for (const m of ftcMembers) {
       const rec      = getRecord(day.id, m.id)
       const lunchOv  = getMemberOverride(day.id, m.id)?.lunch
-      const onSheet  = sheetCatered(resById.get(m.id), day.date)
+      // Off Set people are never catered, whatever the sheet says
+      const offSet   = isOffSet(resById.get(m.id))
+      const onSheet  = offSet ? false : sheetCatered(resById.get(m.id), day.date)
       // O on the sheet → listed under Catering Allowance, never counted
       const allowance = !lunchOv && !rec?.collected &&
         (sheetAllowance(resById.get(m.id), day.date) ?? noCatering.has(m.id))
@@ -251,7 +253,11 @@ export default function Catering({ store }) {
       if (!resource) continue
       if (list.some(p => p.id === resource.id)) continue
       const rec      = getRecord(day.id, resource.id)
-      const entitled = getMemberOverride(day.id, resource.id)?.lunch ?? (booking.catering !== false)
+      const addLunchOv = getMemberOverride(day.id, resource.id)?.lunch
+      const addOffSet  = isOffSet(resource)
+      // Off Set → not on the list unless something was recorded for them (an O still shows under Catering Allowance)
+      if (addOffSet && booking.catering !== false && !addLunchOv && !rec?.collected && !rec?.note) continue
+      const entitled = addLunchOv ?? (!addOffSet && booking.catering !== false)
       list.push({
         allowance:   !entitled && booking.catering === false && !rec?.collected,
         key:         `add-${resource.id}`,
@@ -390,6 +396,7 @@ export default function Catering({ store }) {
     const noCatering = new Set(bookings.filter(b => onDay(b) && b.catering === false).map(b => b.resourceId))
     const resById = new Map(resources.map(r => [r.id, r]))
     const ftCount = ftcMembers.filter(m => !getMemberOverride(day.id, m.id)?.exclude &&
+      !isOffSet(resById.get(m.id)) &&
       (sheetCatered(resById.get(m.id), day.date) ?? !noCatering.has(m.id))).length
     const addCount = new Set(
       bookings
@@ -399,7 +406,7 @@ export default function Catering({ store }) {
           b.catering !== false &&
           (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)
         )
-        .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional')?.id)
+        .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional' && !isOffSet(r))?.id)
         .filter(id => id && !ftIds.has(id))
     ).size
     const sceneCastIds = new Set((day.scenes ?? []).flatMap(s => s.castMemberIds ?? []))

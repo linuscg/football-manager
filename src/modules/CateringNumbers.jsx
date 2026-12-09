@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react'
-import { sheetCatered, sheetAllowance } from '../lib/sheetCatering'
+import { sheetCatered, sheetAllowance, isOffSet } from '../lib/sheetCatering'
 import { useFullCrewList } from '../store/useFullCrewList'
 import { useCrewStore }         from '../store/useCrewStore'
 import { useBackpageStore }     from '../store/useBackpageStore'
@@ -72,7 +72,7 @@ export default function CateringNumbers({ store }) {
     const ftCount = ftcMembers.filter(m => {
       const ov = getMemberOverride(day.id, m.id)
       // On the crew sheet → counted only with an X that day
-      return !ov?.exclude && (sheetCatered(resById.get(m.id), day.date) ?? !noCatering.has(m.id))
+      return !ov?.exclude && !isOffSet(resById.get(m.id)) && (sheetCatered(resById.get(m.id), day.date) ?? !noCatering.has(m.id))
     }).length
 
     // 2. Additional crew — active bookings on this day, not already fulltime
@@ -85,7 +85,7 @@ export default function CateringNumbers({ store }) {
           b.catering !== false &&
           (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)
         )
-        .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional')?.id)
+        .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional' && !isOffSet(r))?.id)
         .filter(id => id && !ftIds.has(id))
     )
     const addCount = additionalIds.size

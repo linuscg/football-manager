@@ -12,6 +12,9 @@ export function sheetCatered(resource, date) {
   return sc.days.includes(date)
 }
 
+// "Off Set" in the Crew Tracker details → never counted for catering.
+export const isOffSet = resource => (resource?.setStatus ?? 'on') === 'off'
+
 // "Catering Allowance" = working but not catered (an O on the sheet).
 // true / false when the sheet covers that date, null when it doesn't.
 export function sheetAllowance(resource, date) {
