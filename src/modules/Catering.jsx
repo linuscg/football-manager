@@ -358,18 +358,10 @@ export default function Catering({ store }) {
   // ── Search filter ───────────────────────────────────────────────────────────
 
   // People on an O day sit in their own "Catering Allowance" block under the list
-  const allowancePersons = useMemo(() => persons.filter(p => p.allowance), [persons])
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    const main = persons.filter(p => !p.allowance)
-    const list = !q ? main : main.filter(p =>
-      p.name.toLowerCase().includes(q) ||
-      p.role.toLowerCase().includes(q) ||
-      p.dept.toLowerCase().includes(q)
-    )
-    // `persons` is already in the default order (names A–Z, SAs last), and
-    // the sort is stable, so that order breaks ties within a type/dept/role.
+  // Header-row sort, shared by the main list and the Catering Allowance block.
+  // `persons` is already in the default order (names A–Z, SAs last) and the
+  // sort is stable, so that order breaks ties within a type/dept/role.
+  const sortList = useCallback(list => {
     if (sort.key === 'name' && sort.dir === 1) return list
     const text = (a, b, k) => {
       // blanks always sink to the bottom, whichever way the column is sorted
@@ -380,7 +372,20 @@ export default function Catering({ store }) {
       ? (a, b) => TYPE_ORDER.indexOf(a.type) - TYPE_ORDER.indexOf(b.type)
       : (a, b) => text(a, b, sort.key)
     return [...list].sort((a, b) => cmp(a, b) * sort.dir)
-  }, [persons, search, sort])
+  }, [sort])
+
+  const allowancePersons = useMemo(() => sortList(persons.filter(p => p.allowance)), [persons, sortList])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const main = persons.filter(p => !p.allowance)
+    const list = !q ? main : main.filter(p =>
+      p.name.toLowerCase().includes(q) ||
+      p.role.toLowerCase().includes(q) ||
+      p.dept.toLowerCase().includes(q)
+    )
+    return sortList(list)
+  }, [persons, search, sortList])
 
   // ── Stats ───────────────────────────────────────────────────────────────────
 
