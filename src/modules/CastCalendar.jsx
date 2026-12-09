@@ -33,8 +33,9 @@ export default function CastCalendar({ store }) {
       for (const id of d.castMemberIds ?? []) ids.add(id)
       byDay[d.id] = ids
       for (const id of ids) {
-        if (!spans[id]) spans[id] = { dates: [] }
+        if (!spans[id]) spans[id] = { dates: [], days: [] }
         spans[id].dates.push(d.date)
+        spans[id].days.push({ id: d.id, date: d.date, label: dayLabel(d) })
       }
     }
     for (const sp of Object.values(spans)) {
@@ -51,6 +52,12 @@ export default function CastCalendar({ store }) {
       .filter(c => castSpans[c.id])
       .sort((a, b) => castNumCompare(a.castNumber, b.castNumber)),
     [castMembers, castSpans]
+  )
+
+  // Cast view: the full cast list, scheduled or not
+  const allCast = useMemo(
+    () => [...castMembers].sort((a, b) => castNumCompare(a.castNumber, b.castNumber)),
+    [castMembers]
   )
 
   const castLabel = c => [c.castNumber != null && c.castNumber !== '' ? `${c.castNumber}.` : null, c.name || '(unnamed)'].filter(Boolean).join(' ')
@@ -101,12 +108,13 @@ export default function CastCalendar({ store }) {
           <div className="gantt-tabs">
             <button className={`gantt-tab${view === 'calendar' ? ' active' : ''}`} onClick={() => pickView('calendar')}>Calendar</button>
             <button className={`gantt-tab${view === 'list' ? ' active' : ''}`} onClick={() => pickView('list')}>List</button>
+            <button className={`gantt-tab${view === 'cast' ? ' active' : ''}`} onClick={() => pickView('cast')}>Cast</button>
           </div>
         </div>
       </div>
 
       {/* Cast spans summary — gifts planning at a glance */}
-      <div className="crew-db-table-wrap" style={{ marginBottom: 18 }}>
+      {view !== 'cast' && <div className="crew-db-table-wrap" style={{ marginBottom: 18 }}>
         <table className="crew-db-table">
           <thead>
             <tr>
@@ -137,7 +145,37 @@ export default function CastCalendar({ store }) {
             )}
           </tbody>
         </table>
-      </div>
+      </div>}
+
+      {view === 'cast' && allCast.map(c => {
+        const sp = castSpans[c.id]
+        return (
+          <div key={c.id} className="sa-day-card">
+            <div className="sa-day-head">
+              <span className="sa-day-label">{castLabel(c)}</span>
+              {c.role && <span className="sa-day-loc">{c.role}</span>}
+              <span className="sa-day-total">{sp ? `${sp.count} day${sp.count === 1 ? '' : 's'}` : 'Not scheduled'}</span>
+            </div>
+            {sp
+              ? (
+                <div className="cc-list-chips">
+                  {sp.days.map(x => {
+                    const isFirst = sp.first === x.date
+                    const isLast = sp.last === x.date
+                    return (
+                      <span key={x.id} className={`cc-list-item${isFirst ? ' is-first' : ''}${isLast ? ' is-last' : ''}`}>
+                        <strong>{x.label}</strong>&nbsp;{fmtDay(x.date)}
+                        {isFirst && <span className="cc-flag cc-flag--first">FIRST DAY</span>}
+                        {isLast && <span className="cc-flag cc-flag--last">LAST DAY</span>}
+                      </span>
+                    )
+                  })}
+                </div>
+              ) : <div className="stc-none">No days in the schedule yet.</div>}
+          </div>
+        )
+      })}
+      {view === 'cast' && allCast.length === 0 && <div className="stc-none">No cast on the cast list yet.</div>}
 
       {view === 'calendar' && (
         <>

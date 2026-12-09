@@ -38,9 +38,25 @@ export default function StuntsCalendar({ store }) {
 
   // ── Performers ─────────────────────────────────────────────────────────────
   // One list of "performers" from both sources, each with the dates they work.
-  const { performers, byDate } = useMemo(() => {
+  const { performers, allPerformers, byDate } = useMemo(() => {
     const perf = new Map()   // key → { key, label, short, sub, source, dates:Set, dayIds:Set }
     const add = (key, base) => { if (!perf.has(key)) perf.set(key, { ...base, key, dates: new Set(), dayIds: new Set() }); return perf.get(key) }
+
+    const castBase = c => {
+      const hasNum = c.castNumber != null && c.castNumber !== ''
+      return {
+        source: 'cast', castNumber: c.castNumber,
+        label: [hasNum ? `${c.castNumber}.` : null, c.name || '(unnamed)'].filter(Boolean).join(' '),
+        short: hasNum ? String(c.castNumber) : (c.name || '?').slice(0, 8),
+        sub: c.role || '',
+      }
+    }
+    const crewBase = r => ({
+      source: 'crew',
+      label: r.name || '(unnamed)',
+      short: (r.name || '?').split(/\s+/).map(w => w[0]).join('').slice(0, 3).toUpperCase(),
+      sub: r.role || '',
+    })
 
     const stuntCast = new Map(castMembers.filter(isStuntCast).map(c => [c.id, c]))
     for (const d of days) {
@@ -50,13 +66,7 @@ export default function StuntsCalendar({ store }) {
       for (const id of ids) {
         const c = stuntCast.get(id)
         if (!c) continue
-        const hasNum = c.castNumber != null && c.castNumber !== ''
-        const p = add(`cast-${c.id}`, {
-          source: 'cast', castNumber: c.castNumber,
-          label: [hasNum ? `${c.castNumber}.` : null, c.name || '(unnamed)'].filter(Boolean).join(' '),
-          short: hasNum ? String(c.castNumber) : (c.name || '?').slice(0, 8),
-          sub: c.role || '',
-        })
+        const p = add(`cast-${c.id}`, castBase(c))
         p.dates.add(d.date); p.dayIds.add(d.id)
       }
     }
@@ -65,24 +75,25 @@ export default function StuntsCalendar({ store }) {
     for (const b of bookings) {
       const r = stuntCrew.get(b.resourceId)
       if (!r || !b.date || !isActive(b)) continue
-      add(`crew-${r.id}`, {
-        source: 'crew',
-        label: r.name || '(unnamed)',
-        short: (r.name || '?').split(/\s+/).map(w => w[0]).join('').slice(0, 3).toUpperCase(),
-        sub: r.role || '',
-      }).dates.add(b.date)
+      add(`crew-${r.id}`, crewBase(r)).dates.add(b.date)
     }
 
-    const list = [...perf.values()].map(p => {
-      const dates = [...p.dates].sort()
-      return { ...p, first: dates[0], last: dates[dates.length - 1], count: dates.length }
-    }).sort((a, b) =>
+    const order = (a, b) =>
       (a.source === 'crew') - (b.source === 'crew') ||
       (a.source === 'cast' ? castNumCompare(a.castNumber, b.castNumber) : a.label.localeCompare(b.label))
-    )
+    const finish = p => {
+      const dates = [...p.dates].sort()
+      return { ...p, sortedDates: dates, first: dates[0], last: dates[dates.length - 1], count: dates.length }
+    }
+    const list = [...perf.values()].map(finish).sort(order)
     const dateMap = {}       // iso → performers working that date
     for (const p of list) for (const dt of p.dates) (dateMap[dt] ??= []).push(p)
-    return { performers: list, byDate: dateMap }
+    // Stunts view: every stunt performer, including those with no days yet
+    const everyone = [...list]
+    for (const c of stuntCast.values()) if (!perf.has(`cast-${c.id}`)) everyone.push(finish({ ...castBase(c), key: `cast-${c.id}`, dates: new Set() }))
+    for (const r of stuntCrew.values()) if (!perf.has(`crew-${r.id}`)) everyone.push(finish({ ...crewBase(r), key: `crew-${r.id}`, dates: new Set() }))
+    everyone.sort(order)
+    return { performers: list, allPerformers: everyone, byDate: dateMap }
   }, [days, castMembers, resources, bookings])
 
   // ── Stunt descriptions from the Schedule breakdown ─────────────────────────
@@ -183,6 +194,7 @@ export default function StuntsCalendar({ store }) {
           <div className="gantt-tabs">
             <button className={`gantt-tab${view === 'calendar' ? ' active' : ''}`} onClick={() => pickView('calendar')}>Calendar</button>
             <button className={`gantt-tab${view === 'list' ? ' active' : ''}`} onClick={() => pickView('list')}>List</button>
+            <button className={`gantt-tab${view === 'stunts' ? ' active' : ''}`} onClick={() => pickView('stunts')}>Stunts</button>
           </div>
         </div>
       </div>
@@ -206,7 +218,7 @@ export default function StuntsCalendar({ store }) {
       )}
 
       {/* Performer spans */}
-      <div className="crew-db-table-wrap" style={{ marginBottom: 18 }}>
+      {view !== 'stunts' && <div className="crew-db-table-wrap" style={{ marginBottom: 18 }}>
         <table className="crew-db-table">
           <thead>
             <tr>
@@ -236,7 +248,38 @@ export default function StuntsCalendar({ store }) {
             )}
           </tbody>
         </table>
-      </div>
+      </div>}
+
+      {view === 'stunts' && allPerformers.map(p => (
+        <div key={p.key} className="sa-day-card">
+          <div className="sa-day-head">
+            <span className="sa-day-label">{p.label}</span>
+            {p.sub && <span className="sa-day-loc">{p.sub}</span>}
+            <span className="sa-day-loc">{p.source === 'cast' ? 'Schedule' : 'Crew Tracker'}</span>
+            <span className="sa-day-total">{p.count ? `${p.count} day${p.count === 1 ? '' : 's'}` : 'Not scheduled'}</span>
+          </div>
+          {p.count > 0
+            ? (
+              <div className="cc-list-chips">
+                {p.sortedDates.map(date => {
+                  const isFirst = p.first === date, isLast = p.last === date
+                  const dd = days.filter(d => d.date === date)
+                  const coord = coordStatus(date)
+                  return (
+                    <span key={date} className={`cc-list-item${isFirst ? ' is-first' : ''}${isLast ? ' is-last' : ''}`}
+                      title={[...(stuntsByDate[date] ?? []), coord.ok ? null : `Coordinator not in — ${coord.why}`].filter(Boolean).join('\n')}>
+                      {dd.length > 0 && <><strong>{dd.map(dayLabel).join(' / ')}</strong>&nbsp;</>}{fmtDay(date)}
+                      {!coord.ok && <span className="cc-flag cc-flag--last">⚠ NO COORD</span>}
+                      {isFirst && <span className="cc-flag cc-flag--first">FIRST DAY</span>}
+                      {isLast && <span className="cc-flag cc-flag--last">LAST DAY</span>}
+                    </span>
+                  )
+                })}
+              </div>
+            ) : <div className="stc-none">No days in the schedule yet.</div>}
+        </div>
+      ))}
+      {view === 'stunts' && allPerformers.length === 0 && <div className="stc-none">No stunt performers yet.</div>}
 
       {view === 'calendar' && (
         <>
