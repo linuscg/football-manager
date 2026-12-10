@@ -244,6 +244,9 @@ serve(async (req) => {
       subject,
       text: text ?? '',
     }
+    // Replies go to whoever pressed Send (their signed-in address, taken from
+    // the verified session — never from the request body).
+    if (callerEmail) payload.reply_to = callerEmail
     // Optional rich body (built client-side from the template's **/*/__ markers)
     if (typeof reqBody.html === 'string' && reqBody.html.length < 200000) {
       payload.html = reqBody.html
