@@ -26,6 +26,28 @@ function fmtShort(dateStr) {
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
 }
 
+// "1 3/8" → 1.375, "4/8" → 0.5, "2" → 2
+function pagesValue(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return null
+  const m = s.match(/^(\d+)?\s*(?:(\d+)\s*\/\s*(\d+))?$/)
+  if (!m || (m[1] == null && m[2] == null)) return parseFloat(s) || null
+  return (m[1] ? parseInt(m[1], 10) : 0) + (m[2] ? parseInt(m[2], 10) / (parseInt(m[3], 10) || 1) : 0)
+}
+
+const SORT_COLS = [
+  { key: 'num', label: '#' },
+  { key: 'intExt', label: 'Int/Ext' },
+  { key: 'set', label: 'Set' },
+  { key: 'description', label: 'Description' },
+  { key: 'dayNight', label: 'D/N' },
+  { key: 'storyDay', label: 'SD' },
+  { key: 'pages', label: 'Pgs' },
+  { key: 'scheduled', label: 'Scheduled' },
+  { key: 'date', label: 'Date' },
+  { key: 'dayLocation', label: 'Day location' },
+]
+
 export default function SceneOrderView({ shootDays, production, actions, castMembers = [] }) {
   const [bdOpen, setBdOpen] = useState(false)
   const [editing, setEditing] = useState(null)   // { day, scene, cat, rect }
@@ -90,6 +112,59 @@ export default function SceneOrderView({ shootDays, production, actions, castMem
     return { rows, unnumbered }
   }, [shootDays])
 
+  // ── Column sorting ─────────────────────────────────────────────────────────
+  // Default is script order (# ascending) with the missing-number rows; any
+  // other sort is a flat list of scenes. Blank values always sort last.
+  const [sort, setSort] = useState({ key: 'num', dir: 1 })
+  const scriptOrder = sort.key === 'num' && sort.dir === 1
+  function toggleSort(key) {
+    setSort(s => (s.key === key ? { key, dir: -s.dir } : { key, dir: 1 }))
+  }
+  const sortedRows = useMemo(() => {
+    if (scriptOrder) return null
+    const dayIdx = new Map(dayOptions.map((o, i) => [o.id, i]))
+    const txt = v => { const t = String(v ?? '').trim(); return t || null }
+    const val = r => {
+      const sc = r.scene
+      switch (sort.key) {
+        case 'num': return r.num
+        case 'intExt': return txt(sc.intExt)
+        case 'set': return txt(sc.location)
+        case 'description': return txt(sc.description)
+        case 'dayNight': { const i = DAY_NIGHT.indexOf(sc.dayNight); return i < 0 ? null : i }
+        case 'storyDay': return txt(sc.storyDay)
+        case 'pages': return pagesValue(sc.pages)
+        case 'scheduled': return dayIdx.get(r.day.id) ?? null
+        case 'date': return txt(r.day.date)
+        case 'dayLocation': return txt(r.day.location)
+        default: {   // an Additional Info category
+          const lines = (extrasByScene[sc.id]?.[sort.key] ?? []).map(x => rowText(sort.key, x)).filter(t => t.trim())
+          return lines.length ? lines.join(' ') : null
+        }
+      }
+    }
+    const script = (a, b) =>
+      (a.num == null) - (b.num == null) || (a.num ?? 0) - (b.num ?? 0) ||
+      a.suffix.localeCompare(b.suffix, undefined, { numeric: true })
+    const all = [...rows.filter(r => r.kind === 'scene'), ...unnumbered].map(r => ({ r, v: val(r) }))
+    all.sort((a, b) => {
+      if (a.v == null || b.v == null) return (a.v == null) - (b.v == null) || script(a.r, b.r)
+      const c = typeof a.v === 'number' && typeof b.v === 'number'
+        ? a.v - b.v
+        : String(a.v).localeCompare(String(b.v), undefined, { numeric: true, sensitivity: 'base' })
+      return c * sort.dir || script(a.r, b.r)
+    })
+    return all.map(x => x.r)
+  }, [scriptOrder, sort, rows, unnumbered, dayOptions, extrasByScene])
+  const sortHead = (key, label) => (
+    <button key={key} type="button"
+      className={`cat-sort-btn${sort.key === key ? ' cat-sort-btn--on' : ''}`}
+      title={`Sort by ${label}`}
+      onClick={() => toggleSort(key)}>
+      {label}<span className="cat-sort-arrow">{sort.key === key ? (sort.dir === 1 ? '▲' : '▼') : '↕'}</span>
+    </button>
+  )
+
   function setOmitted(num, isOmitted) {
     const key = String(num)
     const list = (production.omittedScenes ?? []).map(String).filter(v => v !== key)
@@ -145,24 +220,23 @@ export default function SceneOrderView({ shootDays, production, actions, castMem
         {missingCount > 0 && <span className="sceneorder-summary-missing"><strong>{missingCount}</strong> missing</span>}
         {dupCount > 0 && <span className="sceneorder-summary-missing"><strong>{dupCount}</strong> duplicated</span>}
         {omittedCount > 0 && <span className="sceneorder-summary-omitted"><strong>{omittedCount}</strong> omitted</span>}
+        {!scriptOrder && (
+          <button className="pm-btn pm-btn--ghost pm-btn--sm" onClick={() => setSort({ key: 'num', dir: 1 })}
+            title="Back to script order, with missing scene numbers shown">↺ Script order</button>
+        )}
       </div>
 
       <div className="sceneorder-table sceneorder-table--wide">
         <div className="sceneorder-row sceneorder-row--head" style={gridStyle}>
-          <span>#</span>
-          <span>Int/Ext</span>
-          <span>Set</span>
-          <span>Description</span>
-          <span>D/N</span>
-          <span>SD</span>
-          <span>Pgs</span>
-          <span>Scheduled</span>
-          <span>Date</span>
-          <span>Day location</span>
-          {EXTRAS_CATEGORIES.map(c => <span key={c.key}>{c.label}</span>)}
+          {SORT_COLS.map(c => sortHead(c.key, c.label))}
+          {EXTRAS_CATEGORIES.map(c => sortHead(c.key, c.label))}
         </div>
 
-        {rows.map(r => r.kind === 'gap' ? (
+        {sortedRows && sortedRows.map(r => (
+          <SceneRow key={r.scene.id} r={r} dayOptions={dayOptions} upd={upd} actions={actions} dup={dupInfo(r)} extrasCols={extrasCols} />
+        ))}
+
+        {!sortedRows && rows.map(r => r.kind === 'gap' ? (
           <div
             key={`gap-${r.num}`}
             style={gridStyle}
@@ -195,7 +269,7 @@ export default function SceneOrderView({ shootDays, production, actions, castMem
           />
         ))}
 
-        {unnumbered.length > 0 && (
+        {!sortedRows && unnumbered.length > 0 && (
           <>
             <div className="sceneorder-section">Unnumbered scenes</div>
             {unnumbered.map(r => (
