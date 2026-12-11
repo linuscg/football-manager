@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react'
 import { useCrewStore } from '../store/useCrewStore'
 import { useBackpageStore } from '../store/useBackpageStore'
+import { intlPhone } from '../lib/phone'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -127,7 +128,7 @@ export default function CallSheetInfo({ store }) {
       const dept = callSheetDept(r.department)
       if (!byDept.has(dept)) byDept.set(dept, [])
       byDept.get(dept).push({
-        id: r.id, name: r.name || '(unnamed)', role: titleCase(r.role), phone: (r.contactPhone ?? '').trim(),
+        id: r.id, name: r.name || '(unnamed)', role: titleCase(r.role), phone: intlPhone(r.contactPhone),
         call: call && call !== gen ? call : '', sortOrder: r.sortOrder ?? 0, isVendor: Boolean(r.isVendorCrew),
       })
     }
