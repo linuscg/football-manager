@@ -99,8 +99,8 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
     const call   = dim ? esc(item.status) : esc(hhmm(item.call))
     const wrap   = dim ? '' : esc(hhmm(item.wrap))
     return `<tr class="${cls}">
-      <td class="c-name">${esc(item.name)}</td>
-      <td class="c-role">${esc(item.role)}</td>
+      <td class="c-name"><span class="fit">${esc(item.name)}</span></td>
+      <td class="c-role"><span class="fit">${esc(item.role)}</span></td>
       <td class="c-time">${call}</td>
       <td class="c-time">${wrap}</td>
     </tr>`
@@ -298,9 +298,9 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
   }
 
   /* ── Column widths ── */
-  .ch-name { width: 38%; text-align: left; }
-  .ch-role { width: 28%; text-align: left; }
-  .ch-time { width: 17%; text-align: center; padding-left: 1pt !important; padding-right: 1pt !important; }
+  .ch-name { width: 39%; text-align: left; }
+  .ch-role { width: 33%; text-align: left; }
+  .ch-time { width: 14%; text-align: center; padding-left: 1pt !important; padding-right: 1pt !important; }
 
   /* ── Dept header row ── */
   .dept-row td {
@@ -319,13 +319,16 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
 
   /* ── Crew data row ── */
   .crew-row td {
-    padding: 2.5pt 4pt;
+    padding: 2.5pt 3pt;
     border: 0.5pt solid #D1D5DB;
     vertical-align: middle;
     white-space: nowrap;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
+  /* Names and positions are never cut with "…": the script below shrinks the
+     text until it fits its cell (and lets it wrap if it would get unreadable). */
+  .fit { display: inline-block; white-space: nowrap; }
+  .fit--wrap { display: block; white-space: normal; line-height: 1.05; }
   .c-name { font-size: 8pt; color: #111827; }
   .c-role { font-size: 7.5pt; color: #4B5563; }
   /* Times are never cut off: tight padding, no ellipsis */
@@ -362,12 +365,14 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
       font-size: 12px;
       color: #6B7280;
     }
-    .page { background: #fff; padding: 20px; box-shadow: 0 2px 12px rgba(0,0,0,.12); max-width: 297mm; margin: 0 auto; }
+    /* Exactly the printable width (A4 minus the 10mm side margins) so text
+       fitted on screen fits identically on paper. */
+    .page { background: #fff; padding: 0; width: 190mm; margin: 0 auto; outline: 20px solid #fff; box-shadow: 0 2px 12px 20px rgba(0,0,0,.12); }
   }
   @media print {
     .print-bar { display: none; }
     body { padding: 0; background: #fff; }
-    .page { box-shadow: none; padding: 0; }
+    .page { box-shadow: none; outline: none; padding: 0; width: auto; }
   }
 </style>
 </head>
@@ -403,7 +408,27 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
 <script>
   // Auto-trigger print on load so clicking "Export PDF" in the app
   // immediately opens the save dialog without an extra click.
-  window.addEventListener('load', () => window.print())
+  // Shrink any name / position that doesn't fit its cell instead of cutting it.
+  function fitText() {
+    var MIN = 6, STEP = 0.25   // below 6pt it wraps onto a second line instead
+    document.querySelectorAll('.fit').forEach(function (el) {
+      var td = el.parentElement
+      var cs = getComputedStyle(td)
+      var room = td.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)
+      el.classList.remove('fit--wrap')
+      el.style.fontSize = ''
+      var size = parseFloat(getComputedStyle(el).fontSize) * 0.75   // px → pt
+      while (el.offsetWidth > room && size > MIN) {
+        size -= STEP
+        el.style.fontSize = size + 'pt'
+      }
+      if (el.offsetWidth > room) el.classList.add('fit--wrap')
+    })
+  }
+  window.addEventListener('load', function () {
+    var go = function () { fitText(); window.print() }
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(go); else go()
+  })
 </script>
 </body>
 </html>`
