@@ -11919,3 +11919,9 @@ table.sa-table { display: table; width: 100%; }
 .equip-export-row:hover { background: #f3f4f6; }
 .equip-export-cat { flex: 1; font-weight: 600; }
 .equip-export-n { font-size: 12px; color: #6b7280; }
+
+/* Catering Numbers: select rows + copy */
+.catn-copybar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.catn-copybar-note { font-size: 12px; color: #6b7280; }
+.catn-th--pick, .catn-td--pick { width: 30px; text-align: center; padding-left: 8px; padding-right: 4px; }
+.catn-row.is-picked > td { background: #eff6ff; }

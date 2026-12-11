@@ -136,6 +136,42 @@ export default function CateringNumbers({ store }) {
     allowance: acc.allowance + r.allowance,
   }), { allowance: 0, ft: 0, add: 0, cast: 0, sa: 0, addl: 0, total: 0, adjusted: 0, collected: 0 }), [rows])
 
+  // ── Select rows + copy ─────────────────────────────────────────────────────
+  const [picked, setPicked] = useState(() => new Set())
+  const [copied, setCopied] = useState('')
+  const pickedRows = rows.filter(r => picked.has(r.day.id))
+  const allPicked = rows.length > 0 && pickedRows.length === rows.length
+  function togglePick(id) {
+    setPicked(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n })
+  }
+  async function copyPicked() {
+    const head = ['Day', 'Fulltime Crew', 'Additional Crew', 'Cast', 'SAs', 'Catering Additionals', 'Total', 'Catering Estimate', 'Catering Allowance']
+    const body = pickedRows.map(r => [
+      dayLabel(r.day).primary, r.ftCount, r.addCount, r.castCount, r.saCount, r.addl, r.total, r.adjusted, r.allowance,
+    ])
+    const text = [head, ...body].map(l => l.join('\t')).join('\n')
+    const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    const cell = 'border:1px solid #ccc;padding:4px 8px;'
+    const html = `<table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px">`
+      + `<tr>${head.map(h => `<th style="${cell}background:#f3f4f6;text-align:left">${esc(h)}</th>`).join('')}</tr>`
+      + body.map(l => `<tr>${l.map((v, i) => `<td style="${cell}${i ? 'text-align:right' : ''}">${esc(v)}</td>`).join('')}</tr>`).join('')
+      + `</table>`
+    try {
+      if (window.ClipboardItem && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/plain': new Blob([text], { type: 'text/plain' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
+        })])
+      } else {
+        await navigator.clipboard.writeText(text)
+      }
+      setCopied(`Copied ${body.length} day${body.length === 1 ? '' : 's'}`)
+    } catch {
+      setCopied('Copy failed — your browser blocked the clipboard')
+    }
+    setTimeout(() => setCopied(''), 2500)
+  }
+
   if (allDays.length === 0) {
     return (
       <div className="catn-empty">
@@ -148,10 +184,21 @@ export default function CateringNumbers({ store }) {
 
   return (
     <div className="catn-wrap">
+      <div className="catn-copybar">
+        <button className="pm-btn pm-btn--primary pm-btn--sm" disabled={pickedRows.length === 0} onClick={copyPicked}>
+          Copy {pickedRows.length || ''} selected day{pickedRows.length === 1 ? '' : 's'}
+        </button>
+        {pickedRows.length > 0 && <button className="pm-btn pm-btn--ghost pm-btn--sm" onClick={() => setPicked(new Set())}>Clear</button>}
+        <span className="catn-copybar-note">{copied || 'Tick the days you want, then copy — pastes as a table into an email or spreadsheet.'}</span>
+      </div>
       <div className="catn-table-wrap">
         <table className="catn-table">
           <thead>
             <tr>
+              <th className="catn-th catn-th--pick">
+                <input type="checkbox" checked={allPicked} title="Select all days"
+                  onChange={() => setPicked(allPicked ? new Set() : new Set(rows.map(r => r.day.id)))} />
+              </th>
               <th className="catn-th catn-th--day">Day</th>
               <th className="catn-th catn-th--num" title="Fulltime crew (excluding those marked absent on this day)">Fulltime Crew</th>
               <th className="catn-th catn-th--num" title="Additional crew with active bookings on this day">Additional Crew</th>
@@ -168,7 +215,10 @@ export default function CateringNumbers({ store }) {
             {rows.map(({ day, ftCount, addCount, castCount, saCount, addl, total, adjusted, collected, allowance }) => {
               const { primary, sub } = dayLabel(day)
               return (
-                <tr key={day.id} className={`catn-row catn-row--${day.dayCategory}`}>
+                <tr key={day.id} className={`catn-row catn-row--${day.dayCategory}${picked.has(day.id) ? ' is-picked' : ''}`}>
+                  <td className="catn-td catn-td--pick">
+                    <input type="checkbox" checked={picked.has(day.id)} onChange={() => togglePick(day.id)} title="Select this day to copy" />
+                  </td>
                   <td className="catn-td catn-td--day">
                     <span className="catn-day-primary">{primary}</span>
                     {sub && <span className="catn-day-sub">{sub}</span>}
@@ -200,6 +250,7 @@ export default function CateringNumbers({ store }) {
           </tbody>
           <tfoot>
             <tr className="catn-foot-row">
+              <td className="catn-td catn-td--foot" />
               <td className="catn-td catn-td--foot-label">Totals</td>
               <td className="catn-td catn-td--num catn-td--foot">{totals.ft}</td>
               <td className="catn-td catn-td--num catn-td--foot">{totals.add}</td>
