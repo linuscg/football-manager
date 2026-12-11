@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo } from 'react'
 import { useFullCrewList } from '../store/useFullCrewList'
 import { useCrewStore }            from '../store/useCrewStore'
 import { useBackpageStore }        from '../store/useBackpageStore'
+import { sheetAllowance }          from '../lib/sheetCatering'
 import { exportBackpageXLSX }      from '../lib/exportBackpage'
 import { exportBackpagePDF }       from '../lib/exportBackpagePDF'
 import { generatePreCallSummary }  from '../lib/backpageSummary'
@@ -112,6 +113,7 @@ function CrewRow({
   dayCategory, sameDateDays,
   getMemberOverride, upsertMemberOverride,
   isAdditional,   // bool — true for Gantt-booked crew
+  noLunch = false, // "O" on the crew tracker that day → catering allowance, no lunch
 }) {
   const override = getMemberOverride(dayId, m.id)
 
@@ -125,7 +127,7 @@ function CrewRow({
 
   const hasCallOv     = Boolean(lCall)
   const hasWrapOv     = Boolean(lWrap)
-  const lunch         = override?.lunch         ?? true
+  const lunch         = !noLunch && (override?.lunch ?? true)
   const scenechronize = override?.scenechronize ?? false
   const exclude       = override?.exclude       ?? false
 
@@ -257,7 +259,8 @@ function CrewRow({
       <td className="bp-td bp-td-check">
         <input type="checkbox" className="bp-row-check"
           checked={lunch}
-          title={lunch ? 'Taking lunch' : 'No lunch'}
+          disabled={noLunch}
+          title={noLunch ? 'O on the crew tracker — catering allowance, no lunch' : lunch ? 'Taking lunch' : 'No lunch'}
           onChange={e => upsertMemberOverride(dayId, m.id, 'lunch', e.target.checked)}
         />
       </td>
@@ -282,6 +285,7 @@ function DeptSection({
   getDeptSetting, upsertDeptSetting,
   getMemberOverride, upsertMemberOverride,
   isAdditional,   // bool — true for the Additional Crew sections
+  allowanceIds,   // Set of member ids with an "O" on the tracker this day
 }) {
   const setting     = getDeptSetting(dayId, dept)
   const preCallMins = setting.preCallMins ?? 0
@@ -291,7 +295,9 @@ function DeptSection({
   const deptWrap = wrapTime    ? addMins(wrapTime,     derigMins)   : null
 
   // ── Select-all state ──────────────────────────────────────────────────────
-  const lunchCount = members.filter(m => (getMemberOverride(dayId, m.id)?.lunch ?? true)).length
+  const lunchable  = members.filter(m => !allowanceIds?.has(m.id))
+  const lunchCount = lunchable.filter(m => (getMemberOverride(dayId, m.id)?.lunch ?? true)).length
+  const lunchN     = lunchable.length
   const scCount    = members.filter(m => (getMemberOverride(dayId, m.id)?.scenechronize ?? false)).length
   const n          = members.length
 
@@ -299,15 +305,15 @@ function DeptSection({
   const scAllRef    = useRef(null)
 
   useEffect(() => {
-    if (lunchAllRef.current) lunchAllRef.current.indeterminate = lunchCount > 0 && lunchCount < n
-  }, [lunchCount, n])
+    if (lunchAllRef.current) lunchAllRef.current.indeterminate = lunchCount > 0 && lunchCount < lunchN
+  }, [lunchCount, lunchN])
   useEffect(() => {
     if (scAllRef.current) scAllRef.current.indeterminate = scCount > 0 && scCount < n
   }, [scCount, n])
 
   function toggleAllLunch() {
-    const newVal = lunchCount < n   // if not all on, turn all on; if all on, turn all off
-    members.forEach(m => upsertMemberOverride(dayId, m.id, 'lunch', newVal))
+    const newVal = lunchCount < lunchN   // if not all on, turn all on; if all on, turn all off
+    lunchable.forEach(m => upsertMemberOverride(dayId, m.id, 'lunch', newVal))
   }
   function toggleAllSc() {
     const newVal = scCount < n
@@ -370,7 +376,7 @@ function DeptSection({
                   ref={lunchAllRef}
                   type="checkbox"
                   className="bp-row-check"
-                  checked={lunchCount === n}
+                  checked={lunchN > 0 && lunchCount === lunchN}
                   onChange={toggleAllLunch}
                 />
               </label>
@@ -399,6 +405,7 @@ function DeptSection({
               deptWrap={deptWrap}
               dayCategory={dayCategory}
               sameDateDays={sameDateDays}
+              noLunch={Boolean(allowanceIds?.has(m.id))}
               getMemberOverride={getMemberOverride}
               upsertMemberOverride={upsertMemberOverride}
               isAdditional={isAdditional}
@@ -534,6 +541,17 @@ export default function Backpage({ store }) {
       .sort((a, b) => a.sortOrder - b.sortOrder)
   }, [additionalBookingMap, resources])
 
+  // "O" on the crew tracker that day = working, catering allowance, no lunch.
+  // Full-time: from the sheet marks; dailies/vendors: the booking's catering flag.
+  const allowanceIds = useMemo(() => {
+    const ids = new Set()
+    if (!day) return ids
+    const resById = new Map(resources.map(r => [r.id, r]))
+    for (const m of members) if (sheetAllowance(resById.get(m.id), day.date) === true) ids.add(m.id)
+    for (const [id, b] of Object.entries(additionalBookingMap)) if (b.catering === false) ids.add(id)
+    return ids
+  }, [day, members, resources, additionalBookingMap])
+
   const addGroupMap = useMemo(() => {
     const map = {}
     for (const m of additionalMembers) {
@@ -647,7 +665,7 @@ export default function Backpage({ store }) {
   const allDayMembers      = day ? [...members, ...additionalMembers] : []
   const totalCrew          = allDayMembers.length
   const totalLunch         = day
-    ? allDayMembers.filter(m => (getMemberOverride(day.id, m.id)?.lunch ?? true)).length
+    ? allDayMembers.filter(m => !allowanceIds.has(m.id) && (getMemberOverride(day.id, m.id)?.lunch ?? true)).length
     : 0
   const totalScenechronize = day
     ? allDayMembers.filter(m => (getMemberOverride(day.id, m.id)?.scenechronize ?? false)).length
@@ -848,6 +866,7 @@ export default function Backpage({ store }) {
                 sameDateDays={sameDateDays}
                 getDeptSetting={getDeptSetting}
                 upsertDeptSetting={upsertDeptSetting}
+                allowanceIds={allowanceIds}
                 getMemberOverride={getMemberOverride}
                 upsertMemberOverride={upsertMemberOverride}
               />
@@ -876,6 +895,7 @@ export default function Backpage({ store }) {
                     sameDateDays={sameDateDays}
                     getDeptSetting={getDeptSetting}
                     upsertDeptSetting={upsertDeptSetting}
+                    allowanceIds={allowanceIds}
                     getMemberOverride={getMemberOverride}
                     upsertMemberOverride={upsertMemberOverride}
                     isAdditional={true}
