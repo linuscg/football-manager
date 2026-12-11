@@ -24,6 +24,12 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
       .replace(/"/g, '&quot;')
   }
 
+  // "08:00:00" → "08:00" (anything that isn't a clock time is left as typed)
+  function hhmm(t) {
+    const m = String(t ?? '').trim().match(/^(\d{1,2}:\d{2}):\d{2}$/)
+    return m ? m[1] : String(t ?? '')
+  }
+
   // Dept sort — Producers → Directors → Production → A-Z (same as XLSX)
   function deptPriority(name) {
     const base = name.replace(/ - Additional$/i, '').trim().toLowerCase()
@@ -90,8 +96,8 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
     const dim    = item.excluded || (item.status && item.status !== 'work')
     const strike = item.status === 'N/A'
     const cls    = ['crew-row', dim ? 'crew-row--dim' : '', strike ? 'crew-row--strike' : ''].filter(Boolean).join(' ')
-    const call   = dim ? esc(item.status) : esc(item.call)
-    const wrap   = dim ? '' : esc(item.wrap)
+    const call   = dim ? esc(item.status) : esc(hhmm(item.call))
+    const wrap   = dim ? '' : esc(hhmm(item.wrap))
     return `<tr class="${cls}">
       <td class="c-name">${esc(item.name)}</td>
       <td class="c-role">${esc(item.role)}</td>
@@ -148,7 +154,7 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
     : (day.dayCategory || 'Day').toUpperCase()
 
   const locText  = day.locations?.[0] || day.unitBase || ''
-  const callText = day.generalCall ? `General Call: ${day.generalCall}` : ''
+  const callText = day.generalCall ? `General Call: ${hhmm(day.generalCall)}` : ''
 
   const dlDate = day.date
     ? new Date(day.date + 'T00:00:00')
@@ -292,9 +298,9 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
   }
 
   /* ── Column widths ── */
-  .ch-name { width: 40%; text-align: left; }
-  .ch-role { width: 30%; text-align: left; }
-  .ch-time { width: 15%; text-align: center; }
+  .ch-name { width: 38%; text-align: left; }
+  .ch-role { width: 28%; text-align: left; }
+  .ch-time { width: 17%; text-align: center; padding-left: 1pt !important; padding-right: 1pt !important; }
 
   /* ── Dept header row ── */
   .dept-row td {
@@ -322,7 +328,12 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [] }) {
   }
   .c-name { font-size: 8pt; color: #111827; }
   .c-role { font-size: 7.5pt; color: #4B5563; }
-  .c-time { font-size: 8pt; font-weight: 700; text-align: center; color: #111827; }
+  /* Times are never cut off: tight padding, no ellipsis */
+  .crew-row td.c-time {
+    font-size: 8pt; font-weight: 700; text-align: center; color: #111827;
+    padding-left: 1pt; padding-right: 1pt;
+    overflow: visible; text-overflow: clip;
+  }
 
   .crew-row--dim td  { color: #AAAAAA !important; font-style: italic; background: #F3F4F6; }
   .crew-row--strike td { text-decoration: line-through; }
