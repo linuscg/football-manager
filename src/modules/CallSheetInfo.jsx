@@ -135,22 +135,20 @@ export default function CallSheetInfo({ store }) {
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([dept, people]) => {
         people.sort((a, b) => a.sortOrder - b.sortOrder)
-        // One line per role, in first-appearance order: "Role(s): Name (phone), Name (phone)"
-        const byRole = new Map()
+        // One row per person: Title | Name | Phone. Unnamed placeholders
+        // ("TBC UNIT DRIVER #1") collapse to one row per role: "Unit Drivers | 3 x TBC".
+        const clean = role => role.replace(/[.\s]+$/, '')
+        const rows = []
+        const tbc = new Map()
         for (const p of people) {
-          const k = p.role.toLowerCase().replace(/[.\s]+$/, '')
-          if (!byRole.has(k)) byRole.set(k, { role: p.role, people: [] })
-          byRole.get(k).people.push(p)
+          if (/^tbc\b/i.test(p.name)) {
+            const k = clean(p.role).toLowerCase()
+            if (!tbc.has(k)) { const row = { title: clean(p.role), n: 0, tbc: true }; tbc.set(k, row); rows.push(row) }
+            tbc.get(k).n++
+          } else rows.push({ title: clean(p.role), name: p.name, phone: p.phone, call: p.call })
         }
-        // Unnamed placeholders ("TBC UNIT DRIVER #1") collapse to "3 x Unit Drivers"
-        const lines = []
-        for (const l of byRole.values()) {
-          const named = l.people.filter(p => !/^tbc\b/i.test(p.name))
-          const tbc = l.people.length - named.length
-          if (named.length) lines.push({ role: l.role.replace(/[.\s]+$/, ''), people: named })
-          if (tbc) lines.push({ role: l.role.replace(/[.\s]+$/, ''), people: [], tbc })
-        }
-        return { dept, count: people.length, lines, people }
+        for (const r of rows) if (r.tbc) { r.title = plural(r.title, r.n); r.name = `${r.n} x TBC`; r.phone = ''; r.call = '' }
+        return { dept, count: people.length, rows, people }
       })
   }, [day, bookings, resources, getMemberOverride, getDeptSetting])
 
@@ -194,30 +192,36 @@ export default function CallSheetInfo({ store }) {
       const XLSX = (await import('xlsx-js-style')).default
       const bold = { font: { bold: true } }
       const head = { font: { bold: true, color: { rgb: 'FFFFFF' } }, fill: { fgColor: { rgb: '1A2741' } } }
-      const wrap = { alignment: { wrapText: true, vertical: 'top' } }
       const label = dayOptionLabel(day)
 
-      // Sheet 1 — laid out like the call sheet table: heading | text block
-      const aoa = [[`Call Sheet Info — ${label}`], [], ['ADDITIONAL CREW', '']]
-      const styles = { A1: { font: { bold: true, sz: 14 } }, A3: head, B3: head }
+      // Sheet 1 — per department: a heading row, then Title | Name | Phone
+      const sub = { font: { bold: true }, fill: { fgColor: { rgb: 'E5E7EB' } } }
+      const aoa = [[`Call Sheet Info — ${label}`], [], ['ADDITIONAL CREW', '', ''], ['Title', 'Name', 'Phone number']]
+      const styles = { A1: { font: { bold: true, sz: 14 } }, A3: head, B3: head, C3: head, A4: bold, B4: bold, C4: bold }
+      const merges = [{ s: { r: 2, c: 0 }, e: { r: 2, c: 2 } }]
+      const heading = (text, st) => {
+        aoa.push([text, '', ''])
+        for (const c of 'ABC') styles[`${c}${aoa.length}`] = st
+        merges.push({ s: { r: aoa.length - 1, c: 0 }, e: { r: aoa.length - 1, c: 2 } })
+      }
       for (const g of groups) {
-        aoa.push([g.dept, deptText(g)])
-        styles[`A${aoa.length}`] = { ...bold, alignment: { vertical: 'top' } }
-        styles[`B${aoa.length}`] = wrap
+        heading(g.dept, sub)
+        for (const r of g.rows) aoa.push([r.title, r.call ? `${r.name} — called for ${r.call}` : r.name, r.phone])
       }
-      if (!groups.length) aoa.push(['', 'No additional crew booked'])
-      aoa.push([], ['ADDITIONAL EQUIPMENT', ''])
-      styles[`A${aoa.length}`] = head; styles[`B${aoa.length}`] = head
+      if (!groups.length) aoa.push(['No additional crew booked'])
+      aoa.push([])
+      heading('ADDITIONAL EQUIPMENT', head)
+      aoa.push(['Item', 'Supplier', ''])
+      for (const c of 'AB') styles[`${c}${aoa.length}`] = bold
       for (const g of equipGroups) {
-        aoa.push([g.cat.toUpperCase(), equipText(g)])
-        styles[`A${aoa.length}`] = { ...bold, alignment: { vertical: 'top' } }
-        styles[`B${aoa.length}`] = wrap
+        heading(g.cat.toUpperCase(), sub)
+        for (const it of g.items) aoa.push([it.name, it.vendor, ''])
       }
-      if (!equipGroups.length) aoa.push(['', 'No additional equipment booked'])
+      if (!equipGroups.length) aoa.push(['No additional equipment booked'])
       const ws = XLSX.utils.aoa_to_sheet(aoa)
       for (const [a, st] of Object.entries(styles)) if (ws[a]) ws[a].s = st
-      ws['!cols'] = [{ wch: 26 }, { wch: 110 }]
-      ws['!rows'] = aoa.map(r => (r[1] && String(r[1]).includes('\n') ? { hpt: 15 * String(r[1]).split('\n').length } : {}))
+      ws['!merges'] = merges
+      ws['!cols'] = [{ wch: 36 }, { wch: 40 }, { wch: 22 }]
 
       // Sheets 2 & 3 — plain lists, one row per person / item
       const crewRows = [['Department', 'Role', 'Name', 'Phone', 'Call (if not general call)']]
@@ -244,30 +248,28 @@ export default function CallSheetInfo({ store }) {
     }
   }
 
-  // A line as plain text and as HTML (call time bold, like the call sheet)
-  function renderLine(line, html) {
-    if (line.tbc) {
-      const t = `${line.tbc} x ${plural(line.role, line.tbc) || 'TBC'}`
-      return html ? esc(t) : t
-    }
-    const people = line.people.map(p => {
-      const phone = showPhones && p.phone ? ` (${p.phone})` : ''
-      const call = p.call ? (html ? ` called for <b>${esc(p.call)}</b>` : ` called for ${p.call}`) : ''
-      return `${html ? esc(p.name) : p.name}${html ? esc(phone) : phone}${call}`
-    }).join(', ')
-    const label = plural(line.role, line.people.length)
-    return label ? `${html ? esc(label) : label}: ${people}` : people
+  // A department as rows of cells: Title | Name | Phone (phone column optional).
+  // A call time that differs from the general call rides with the name.
+  const nameCell = (r, html) => {
+    const n = html ? esc(r.name) : r.name
+    return r.call ? (html ? `${n} — called for <b>${esc(r.call)}</b>` : `${n} — called for ${r.call}`) : n
   }
-  const deptText = g => g.lines.map(l => renderLine(l, false)).join('\n')
-  const deptHtml = g => g.lines.map(l => renderLine(l, true)).join('<br>')
+  const cellsOf = (r, html) => [html ? esc(r.title) : r.title, nameCell(r, html), ...(showPhones ? [html ? esc(r.phone) : r.phone] : [])]
+  const TD = 'border:1px solid #ccc;padding:3px 8px;vertical-align:top;'
+  const rowsHtml = g => g.rows.map(r => `<tr>${cellsOf(r, true).map(c => `<td style="${TD}">${c}</td>`).join('')}</tr>`).join('')
+  const TABLE = 'border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'
+  const deptText = g => g.rows.map(r => cellsOf(r, false).join('\t')).join('\n')
+  const deptHtml = g => `<table style="${TABLE}">${rowsHtml(g)}</table>`
 
   async function copy(key, text, html) {
     try { await copyRich(text, html); setCopied(key) } catch { setCopied('error') }
     setTimeout(() => setCopied(''), 2000)
   }
   function copyAll() {
+    const span = showPhones ? 3 : 2
     const text = groups.map(g => `${g.dept}\n${deptText(g)}`).join('\n\n')
-    const html = groups.map(g => `<p><b>${esc(g.dept)}</b><br>${deptHtml(g)}</p>`).join('')
+    const html = `<table style="${TABLE}">` + groups.map(g =>
+      `<tr><td colspan="${span}" style="${TD}background:#e5e7eb;font-weight:bold">${esc(g.dept)}</td></tr>${rowsHtml(g)}`).join('') + '</table>'
     copy('all', text, html)
   }
 
@@ -324,11 +326,20 @@ export default function CallSheetInfo({ store }) {
                   {copied === g.dept ? '✓ Copied' : '⎘ Copy'}
                 </button>
               </div>
-              <div className="csi-text">
-                {g.lines.map((l, i) => (
-                  <div key={i} dangerouslySetInnerHTML={{ __html: renderLine(l, true) }} />
-                ))}
-              </div>
+              <table className="csi-table">
+                <thead>
+                  <tr><th>Title</th><th>Name</th>{showPhones && <th>Phone number</th>}</tr>
+                </thead>
+                <tbody>
+                  {g.rows.map((r, i) => (
+                    <tr key={i}>
+                      <td>{r.title || '—'}</td>
+                      <td>{r.name}{r.call && <> — called for <strong>{r.call}</strong></>}</td>
+                      {showPhones && <td>{r.phone || '—'}</td>}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           ))}
 

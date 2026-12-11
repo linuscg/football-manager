@@ -11935,3 +11935,9 @@ table.sa-table { display: table; width: 100%; }
 .csi-text { padding: 10px 14px 12px; font-size: 13px; line-height: 1.55; color: #111827; user-select: text; }
 .csi-section { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 26px 0 14px; padding-top: 16px; border-top: 1px solid #e5e7eb; }
 .csi-section-title { font-size: 15px; font-weight: 800; color: #111827; }
+.csi-table { width: 100%; border-collapse: collapse; font-size: 13px; user-select: text; }
+.csi-table th { text-align: left; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280; padding: 6px 14px; border-bottom: 1px solid #e5e7eb; }
+.csi-table td { padding: 5px 14px; border-bottom: 1px solid #f3f4f6; color: #111827; vertical-align: top; }
+.csi-table tr:last-child td { border-bottom: none; }
+.csi-table th:nth-child(1), .csi-table td:nth-child(1) { width: 34%; }
+.csi-table th:nth-child(2), .csi-table td:nth-child(2) { width: 40%; }
