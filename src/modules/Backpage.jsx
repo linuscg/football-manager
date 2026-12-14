@@ -423,7 +423,7 @@ function DeptSection({
 
 export default function Backpage({ store }) {
   const { production, shootDays } = store
-  const { members }                    = useFullCrewList()
+  const { members: allFulltime }       = useFullCrewList()
   const { resources, bookings } = useCrewStore()
   const {
     loading: bpLoading,
@@ -504,6 +504,13 @@ export default function Backpage({ store }) {
   //   restore-booked  → set current unit booking back to 'booked'
   //   move-unit       → cancel current, activate target unit
   //   set-unavailable → N/A (unavailable) or O/C (cancelled) in Gantt
+
+  // Fulltime crew who haven't started yet are left off the day entirely (page,
+  // counts and exports). No start date → always listed.
+  const members = useMemo(
+    () => (day?.date ? allFulltime.filter(m => !m.startDate || m.startDate <= day.date) : allFulltime),
+    [allFulltime, day?.date]
+  )
 
   // ── Group fulltime crew by department ──────────────────────────────────
   const FALLBACK = 'Unassigned'
