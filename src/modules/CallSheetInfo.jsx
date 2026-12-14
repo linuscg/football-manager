@@ -2,6 +2,7 @@ import { useState, useMemo } from 'react'
 import { useCrewStore } from '../store/useCrewStore'
 import { useBackpageStore } from '../store/useBackpageStore'
 import { intlPhone } from '../lib/phone'
+import { useCallSheetMarks } from '../store/useCallSheetMarks'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -105,6 +106,40 @@ export default function CallSheetInfo({ store }) {
   const [showPhones, setShowPhones] = useState(() => localStorage.getItem('fm_csinfo_phones') !== '0')
   const [copied, setCopied] = useState('')
 
+  // ── Copied tracking ────────────────────────────────────────────────────────
+  // Each copy / Excel download snapshots what was in the section at that moment
+  // (per day, shared with everyone on the production). Rows still matching the snapshot show grey;
+  // rows added or changed since show green; rows gone since are listed as removed.
+  const { marks, error: marksError, markSections, clearDay } = useCallSheetMarks()
+  const seen = (day && marks[day.id]) || {}
+  function markSeen(sections) {   // [{ key, rows }]
+    if (!day) return
+    markSections(day.id, sections.map(sec => ({
+      key: sec.key, items: Object.fromEntries(sec.rows.map(r => [r.key, { s: r.sig, n: r.label }])),
+    })))
+  }
+  function clearSeen() {
+    if (!day) return
+    if (!window.confirm('Clear the copied marks for this day, for everyone? Everything will show as not yet copied.')) return
+    clearDay(day.id)
+  }
+  // Per-section status: row class lookup, counts, and anything removed since the copy
+  function sectionStatus(key, rows) {
+    const snap = seen[key]
+    if (!snap) return { cls: () => '', fresh: 0, removed: [], at: null }
+    const live = new Set(rows.map(r => r.key))
+    const state = r => (snap.items[r.key]?.s === r.sig ? 'csi-row--done' : 'csi-row--new')
+    return {
+      cls: state,
+      fresh: rows.filter(r => state(r) === 'csi-row--new').length,
+      removed: Object.entries(snap.items).filter(([k]) => !live.has(k)).map(([, v]) => v.n),
+      at: snap.at,
+    }
+  }
+  const fmtAt = iso => new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+  const crewSec = g => ({ key: `crew:${g.dept}`, rows: g.rows })
+  const equipSec = g => ({ key: `equip:${g.cat}`, rows: g.items })
+
   // Additional crew (dailies + vendors) booked on this day, grouped by
   // call-sheet department, then by role. Same day rule as the Backpage.
   const groups = useMemo(() => {
@@ -144,11 +179,12 @@ export default function CallSheetInfo({ store }) {
         for (const p of people) {
           if (/^tbc\b/i.test(p.name)) {
             const k = clean(p.role).toLowerCase()
-            if (!tbc.has(k)) { const row = { title: clean(p.role), n: 0, tbc: true }; tbc.set(k, row); rows.push(row) }
+            if (!tbc.has(k)) { const row = { key: `tbc:${k}`, title: clean(p.role), n: 0, tbc: true }; tbc.set(k, row); rows.push(row) }
             tbc.get(k).n++
-          } else rows.push({ title: clean(p.role), name: p.name, phone: p.phone, call: p.call })
+          } else rows.push({ key: p.id, title: clean(p.role), name: p.name, phone: p.phone, call: p.call })
         }
         for (const r of rows) if (r.tbc) { r.title = plural(r.title, r.n); r.name = `${r.n} x TBC`; r.phone = ''; r.call = '' }
+        for (const r of rows) { r.sig = [r.title, r.name, r.phone, r.call].join('|'); r.label = r.tbc ? `${r.name} ${r.title}` : r.name }
         return { dept, count: people.length, rows, people }
       })
   }, [day, bookings, resources, getMemberOverride, getDeptSetting])
@@ -168,7 +204,8 @@ export default function CallSheetInfo({ store }) {
       if (r.type !== 'equipment' || (r.equipClass ?? 'ros') !== 'additional' || !booked.has(r.id)) continue
       const cat = (r.category ?? '').trim() || 'Uncategorised'
       if (!byCat.has(cat)) byCat.set(cat, [])
-      byCat.get(cat).push({ id: r.id, name: r.name || '(unnamed)', vendor: (r.vendor ?? '').trim(), sortOrder: r.sortOrder ?? 0 })
+      const vendor = (r.vendor ?? '').trim(), name = r.name || '(unnamed)'
+      byCat.get(cat).push({ id: r.id, key: r.id, name, vendor, sig: `${name}|${vendor}`, label: name, sortOrder: r.sortOrder ?? 0 })
     }
     return [...byCat.entries()]
       .sort(([a], [b]) => (a === 'Uncategorised') - (b === 'Uncategorised') || a.localeCompare(b))
@@ -181,7 +218,7 @@ export default function CallSheetInfo({ store }) {
   function copyAllEquip() {
     const text = equipGroups.map(g => `${g.cat.toUpperCase()}\n${equipText(g)}`).join('\n\n')
     const html = equipGroups.map(g => `<p><b>${esc(g.cat.toUpperCase())}</b><br>${equipHtml(g)}</p>`).join('')
-    copy('equip-all', text, html)
+    copy('equip-all', text, html, equipGroups.map(equipSec))
   }
 
   // ── Excel export ───────────────────────────────────────────────────────────
@@ -241,6 +278,7 @@ export default function CallSheetInfo({ store }) {
       XLSX.utils.book_append_sheet(wb, wsEquip, 'Additional Equipment')
       const tag = day.dayCategory === 'main' && day.dayNumber ? `D${day.dayNumber}` : (day.dayCategory ?? 'day')
       XLSX.writeFile(wb, `CallSheetInfo-${tag}-${day.date}.xlsx`)
+      markSeen([...groups.map(crewSec), ...equipGroups.map(equipSec)])
     } catch (e) {
       console.error('[call sheet info] export failed', e)
       alert('Export failed — check console for details.')
@@ -262,8 +300,8 @@ export default function CallSheetInfo({ store }) {
   const deptText = g => g.rows.map(r => cellsOf(r, false).join('\t')).join('\n')
   const deptHtml = g => `<table style="${TABLE}">${rowsHtml(g)}</table>`
 
-  async function copy(key, text, html) {
-    try { await copyRich(text, html); setCopied(key) } catch { setCopied('error') }
+  async function copy(key, text, html, sections = []) {
+    try { await copyRich(text, html); setCopied(key); markSeen(sections) } catch { setCopied('error') }
     setTimeout(() => setCopied(''), 2000)
   }
   function copyAll() {
@@ -271,7 +309,7 @@ export default function CallSheetInfo({ store }) {
     const text = groups.map(g => `${g.dept}\n${deptText(g)}`).join('\n\n')
     const html = `<table style="${TABLE}">` + groups.map(g =>
       `<tr><td colspan="${span}" style="${TD}background:#e5e7eb;font-weight:bold">${esc(g.dept)}</td></tr>${rowsHtml(g)}`).join('') + '</table>'
-    copy('all', text, html)
+    copy('all', text, html, groups.map(crewSec))
   }
 
   const total = groups.reduce((n, g) => n + g.count, 0)
@@ -310,6 +348,14 @@ export default function CallSheetInfo({ store }) {
             <button className="pm-btn pm-btn--ghost pm-btn--sm" onClick={exportExcel} disabled={exporting}>
               {exporting ? 'Exporting…' : '↓ Export Excel'}
             </button>
+            {Object.keys(seen).length > 0 && (
+              <button className="pm-btn pm-btn--ghost pm-btn--sm" onClick={clearSeen}>Clear copied marks</button>
+            )}
+            <span className="csi-legend">
+              <span className="csi-legend-dot csi-legend-dot--done" /> copied
+              <span className="csi-legend-dot csi-legend-dot--new" /> new or changed since copied
+            </span>
+            {marksError && <span className="csi-bar-err">Copied marks aren't saving: {marksError}</span>}
             {copied === 'error' && <span className="csi-bar-err">Copy failed — your browser blocked the clipboard</span>}
           </div>
 
@@ -317,13 +363,15 @@ export default function CallSheetInfo({ store }) {
             <div className="stc-none">No additional crew booked on this day in the Crew Tracker.</div>
           )}
 
-          {groups.map(g => (
+          {groups.map(g => { const st = sectionStatus(`crew:${g.dept}`, g.rows); return (
             <div key={g.dept} className="sa-day-card csi-card">
               <div className="sa-day-head">
                 <span className="sa-day-label">{g.dept}</span>
                 <span className="sa-day-total">{g.count}</span>
+                {st.fresh > 0 && <span className="csi-badge-new">{st.fresh} new</span>}
+                {st.at && <span className="csi-copied-at">Copied {fmtAt(st.at)}</span>}
                 <button className="pm-btn pm-btn--ghost pm-btn--sm csi-copy"
-                  onClick={() => copy(g.dept, deptText(g), deptHtml(g))}>
+                  onClick={() => copy(g.dept, deptText(g), deptHtml(g), [crewSec(g)])}>
                   {copied === g.dept ? '✓ Copied' : '⎘ Copy'}
                 </button>
               </div>
@@ -333,7 +381,7 @@ export default function CallSheetInfo({ store }) {
                 </thead>
                 <tbody>
                   {g.rows.map((r, i) => (
-                    <tr key={i}>
+                    <tr key={i} className={st.cls(r)}>
                       <td>{r.title || '—'}</td>
                       <td>{r.name}{r.call && <> — called for <strong>{r.call}</strong></>}</td>
                       {showPhones && <td>{r.phone || '—'}</td>}
@@ -341,8 +389,9 @@ export default function CallSheetInfo({ store }) {
                   ))}
                 </tbody>
               </table>
+              {st.removed.length > 0 && <div className="csi-removed">Removed since copied: {st.removed.join(', ')}</div>}
             </div>
-          ))}
+          ) })}
 
           <div className="csi-section">
             <span className="csi-section-title">Additional Equipment</span>
@@ -354,21 +403,24 @@ export default function CallSheetInfo({ store }) {
           {equipGroups.length === 0 && (
             <div className="stc-none">No additional equipment booked on this day in the Equipment gantt.</div>
           )}
-          {equipGroups.map(g => (
+          {equipGroups.map(g => { const st = sectionStatus(`equip:${g.cat}`, g.items); return (
             <div key={g.cat} className="sa-day-card csi-card">
               <div className="sa-day-head">
                 <span className="sa-day-label">{g.cat.toUpperCase()}</span>
                 <span className="sa-day-total">{g.items.length}</span>
+                {st.fresh > 0 && <span className="csi-badge-new">{st.fresh} new</span>}
+                {st.at && <span className="csi-copied-at">Copied {fmtAt(st.at)}</span>}
                 <button className="pm-btn pm-btn--ghost pm-btn--sm csi-copy"
-                  onClick={() => copy(`equip-${g.cat}`, equipText(g), equipHtml(g))}>
+                  onClick={() => copy(`equip-${g.cat}`, equipText(g), equipHtml(g), [equipSec(g)])}>
                   {copied === `equip-${g.cat}` ? '✓ Copied' : '⎘ Copy'}
                 </button>
               </div>
               <div className="csi-text">
-                {g.items.map(it => <div key={it.id}>{equipLine(it)}</div>)}
+                {g.items.map(it => <div key={it.id} className={st.cls(it)}>{equipLine(it)}</div>)}
               </div>
+              {st.removed.length > 0 && <div className="csi-removed">Removed since copied: {st.removed.join(', ')}</div>}
             </div>
-          ))}
+          ) })}
         </>
       )}
     </div>

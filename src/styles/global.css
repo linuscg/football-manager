@@ -11941,3 +11941,13 @@ table.sa-table { display: table; width: 100%; }
 .csi-table tr:last-child td { border-bottom: none; }
 .csi-table th:nth-child(1), .csi-table td:nth-child(1) { width: 34%; }
 .csi-table th:nth-child(2), .csi-table td:nth-child(2) { width: 40%; }
+.csi-table tr.csi-row--done td, .csi-text .csi-row--done { color: #9ca3af; }
+.csi-table tr.csi-row--new td, .csi-text .csi-row--new { color: #15803d; font-weight: 600; background: #f0fdf4; }
+.csi-text .csi-row--new { margin: 0 -14px; padding: 0 14px; }
+.csi-badge-new { font-size: 11px; font-weight: 700; color: #15803d; background: #dcfce7; border-radius: 999px; padding: 2px 8px; }
+.csi-copied-at { font-size: 11px; color: #9ca3af; }
+.csi-removed { padding: 6px 14px 9px; font-size: 12px; color: #b91c1c; border-top: 1px solid #f3f4f6; }
+.csi-legend { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #6b7280; }
+.csi-legend-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-left: 6px; }
+.csi-legend-dot--done { background: #9ca3af; }
+.csi-legend-dot--new { background: #16a34a; }
