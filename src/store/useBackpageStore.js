@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { supabase } from '../lib/supabase'
 import { getCurrentProductionId, onProductionChange } from '../lib/productionContext'
 
@@ -23,8 +23,9 @@ function mapOverride(row) {
     wrapTime:      row.wrap_time      ?? null,
     lunch:         row.lunch          ?? true,
     scenechronize: row.scenechronize  ?? false,
-    exclude:       row.exclude        ?? false,
-    status:        row.status         ?? 'work',
+    // null = not set on this day → carried over from the previous day
+    exclude:       row.exclude        ?? null,
+    status:        row.status         ?? null,
   }
 }
 
@@ -43,6 +44,7 @@ export function useBackpageStore() {
   const [deptSettings,    setDeptSettings]    = useState([])
   const [memberOverrides, setMemberOverrides] = useState([])
   const [daySettings,     setDaySettings]     = useState([])
+  const [dayOrder,        setDayOrder]        = useState([])   // shoot days, for carry-over
   const [loading, setLoading] = useState(true)
   const [error,   setError]   = useState(null)
 
@@ -55,11 +57,24 @@ export function useBackpageStore() {
     if (!prodId) return
     const gen = ++loadGenRef.current
     try {
-      const [settingsRes, overridesRes, daySettingsRes] = await Promise.all([
+      // Overrides can pass Supabase's 1,000-row read cap on a long shoot → paged
+      async function allOverrides() {
+        const rows = []
+        for (let from = 0; ; from += 1000) {
+          const { data, error: err } = await supabase.from('backpage_member_overrides')
+            .select('*').eq('production_id', prodId).order('id').range(from, from + 999)
+          if (err) return { error: err }
+          rows.push(...data)
+          if (data.length < 1000) return { data: rows }
+        }
+      }
+      const [settingsRes, overridesRes, daySettingsRes, daysRes] = await Promise.all([
         supabase.from('backpage_dept_settings')    .select('*').eq('production_id', prodId),
-        supabase.from('backpage_member_overrides') .select('*').eq('production_id', prodId),
+        allOverrides(),
         supabase.from('backpage_day_settings')     .select('*').eq('production_id', prodId),
+        supabase.from('shoot_days').select('id, date, day_category, sort_order').eq('production_id', prodId),
       ])
+      if (daysRes.error)        throw daysRes.error
       if (settingsRes.error)    throw settingsRes.error
       if (overridesRes.error)   throw overridesRes.error
       if (daySettingsRes.error) throw daySettingsRes.error
@@ -69,6 +84,7 @@ export function useBackpageStore() {
       setDeptSettings((settingsRes.data    ?? []).map(mapSetting))
       setMemberOverrides((overridesRes.data ?? []).map(mapOverride))
       setDaySettings((daySettingsRes.data   ?? []).map(mapDaySetting))
+      setDayOrder(daysRes.data ?? [])
       setError(null)
     } catch (err) {
       if (gen !== loadGenRef.current) return
@@ -86,6 +102,7 @@ export function useBackpageStore() {
       setDeptSettings([])
       setMemberOverrides([])
       setDaySettings([])
+      setDayOrder([])
       loadAll()
     })
     // Unique topics per hook instance — duplicate joins on a fixed topic
@@ -102,7 +119,11 @@ export function useBackpageStore() {
       .channel(`backpage_day_changes_${crypto.randomUUID()}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'backpage_day_settings' }, loadAll)
       .subscribe()
-    return () => { unsub(); supabase.removeChannel(ch1); supabase.removeChannel(ch2); supabase.removeChannel(ch3) }
+    const ch4 = supabase
+      .channel(`backpage_days_${crypto.randomUUID()}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'shoot_days' }, loadAll)
+      .subscribe()
+    return () => { unsub(); supabase.removeChannel(ch1); supabase.removeChannel(ch2); supabase.removeChannel(ch3); supabase.removeChannel(ch4) }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Dept settings ─────────────────────────────────────────────────────────
@@ -166,8 +187,56 @@ export function useBackpageStore() {
 
   // ── Member overrides ──────────────────────────────────────────────────────
 
+  // Status and Exclude carry forward: a day with nothing set for a person
+  // takes the value from the previous day of the same unit (main → previous
+  // main day, splinter → previous splinter day…), and so on back, until a day
+  // where it was set. Only Work / O/C / N/A carry; a unit move (SPL, PREP…)
+  // belongs to its own date, so the day after reads as Work.
+  const prevDayOf = useMemo(() => {
+    const byCat = new Map()
+    for (const d of dayOrder) {
+      if (!d.date) continue
+      const cat = d.day_category ?? 'main'
+      if (!byCat.has(cat)) byCat.set(cat, [])
+      byCat.get(cat).push(d)
+    }
+    const prev = new Map()
+    for (const list of byCat.values()) {
+      list.sort((a, b) => a.date.localeCompare(b.date) || (a.sort_order ?? 0) - (b.sort_order ?? 0))
+      list.forEach((d, i) => { if (i > 0) prev.set(d.id, list[i - 1].id) })
+    }
+    return prev
+  }, [dayOrder])
+
+  const overrideIndex = useMemo(
+    () => new Map(memberOverrides.map(o => [`${o.dayId}|${o.memberId}`, o])),
+    [memberOverrides]
+  )
+
+  const CARRIED_STATUS = new Set(['work', 'O/C', 'N/A'])
+  function inheritedValue(dayId, memberId, field) {
+    let d = prevDayOf.get(dayId)
+    for (let guard = 0; d && guard < 1000; guard++) {
+      const v = overrideIndex.get(`${d}|${memberId}`)?.[field]
+      if (v != null) return field === 'status' ? (CARRIED_STATUS.has(v) ? v : 'work') : v
+      d = prevDayOf.get(d)
+    }
+    return null
+  }
+
+  // The override as it applies on this day: what was set on the day itself,
+  // with Status / Exclude filled in from earlier days when not set here.
   function getMemberOverride(dayId, memberId) {
-    return memberOverrides.find(o => o.dayId === dayId && o.memberId === memberId) ?? null
+    const raw     = overrideIndex.get(`${dayId}|${memberId}`) ?? null
+    const status  = raw?.status  ?? inheritedValue(dayId, memberId, 'status')  ?? 'work'
+    const exclude = raw?.exclude ?? inheritedValue(dayId, memberId, 'exclude') ?? false
+    if (!raw && status === 'work' && !exclude) return null
+    return {
+      ...(raw ?? { id: null, dayId, memberId, callTime: null, wrapTime: null, lunch: true, scenechronize: false }),
+      status, exclude,
+      statusInherited:  raw?.status  == null && status !== 'work',
+      excludeInherited: raw?.exclude == null && exclude,
+    }
   }
 
   // Column name map for all override fields
@@ -185,8 +254,8 @@ export function useBackpageStore() {
     return o.callTime === null && o.wrapTime === null &&
            (o.lunch === true || o.lunch == null) &&
            !o.scenechronize &&
-           !o.exclude &&
-           (!o.status || o.status === 'work')
+           o.exclude == null &&
+           o.status == null
   }
 
   async function upsertMemberOverride(dayId, memberId, field, value) {
@@ -194,9 +263,14 @@ export function useBackpageStore() {
     const existing = memberOverrides.find(o => o.dayId === dayId && o.memberId === memberId)
 
     // Normalise: empty strings on text fields become null
-    const norm = (field === 'callTime' || field === 'wrapTime')
+    // Status / Exclude: choosing what the day would show anyway (carried over,
+    // or Work / not excluded) stores nothing, so the day keeps following the
+    // one before; anything else is pinned on this day.
+    let norm = (field === 'callTime' || field === 'wrapTime')
       ? (value?.trim() || null)
       : value
+    if (field === 'status' && value === (inheritedValue(dayId, memberId, 'status') ?? 'work')) norm = null
+    if (field === 'exclude' && Boolean(value) === Boolean(inheritedValue(dayId, memberId, 'exclude'))) norm = null
 
     if (existing) {
       const updated = { ...existing, [field]: norm }
@@ -217,7 +291,7 @@ export function useBackpageStore() {
     } else {
       // Don't create a row for a no-op (e.g. clearing an already-default value)
       const candidate = {
-        callTime: null, wrapTime: null, lunch: true, scenechronize: false, exclude: false, status: 'work',
+        callTime: null, wrapTime: null, lunch: true, scenechronize: false, exclude: null, status: null,
         [field]: norm,
       }
       if (isDefaultOverride(candidate)) return

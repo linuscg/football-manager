@@ -162,6 +162,7 @@ function CrewRow({
       <td className="bp-td bp-td-status">
         <select
           className={`bp-status-select${isOffWork ? ' is-offwork' : ''}`}
+          title={override?.statusInherited ? 'Carried over from the previous day — change it here to set this day' : undefined}
           value={status}
           onChange={e => {
             const newVal = e.target.value
@@ -250,7 +251,8 @@ function CrewRow({
       <td className="bp-td bp-td-check">
         <input type="checkbox" className="bp-row-check bp-row-check--exclude"
           checked={exclude}
-          title={exclude ? 'Excluded — click to include' : 'Included — click to exclude'}
+          title={override?.excludeInherited ? 'Excluded — carried over from the previous day. Click to include on this day'
+            : exclude ? 'Excluded — click to include' : 'Included — click to exclude'}
           onChange={e => upsertMemberOverride(dayId, m.id, 'exclude', e.target.checked)}
         />
       </td>
