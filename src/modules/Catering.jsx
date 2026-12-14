@@ -205,27 +205,28 @@ export default function Catering({ store }) {
     const list = []
     const resById = new Map(resources.map(r => [r.id, r]))
 
-    // Working-but-not-catered days ("O" in the crew sheet) → not entitled
-    // unless the Backpage lunch override says otherwise.
+    // Working-but-not-catered days ("O" in the crew sheet) → not entitled.
+    // The Backpage Lunch tick can only take lunch away (un-ticked); a ticked box
+    // is the default on every saved Backpage row, so it never overrides the sheet.
     const noCatering = new Set(
       bookings.filter(b => b.date === day.date && b.catering === false &&
         (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)).map(b => b.resourceId)
     )
 
     // 1. Fulltime crew — on the crew sheet, only those with an X on this day.
-    // Someone without an X still shows if they were given a lunch override,
-    // collected a lunch or have a note, so nothing recorded disappears.
+    // Someone without an X still shows if they collected a lunch or have a
+    // note, so nothing recorded disappears.
     for (const m of ftcMembers) {
       const rec      = getRecord(day.id, m.id)
-      const lunchOv  = getMemberOverride(day.id, m.id)?.lunch
+      const lunchOff = getMemberOverride(day.id, m.id)?.lunch === false
       // Off Set people are never catered, whatever the sheet says
       const offSet   = isOffSet(resById.get(m.id))
       const onSheet  = offSet ? false : sheetCatered(resById.get(m.id), day.date)
       // O on the sheet → listed under Catering Allowance, never counted
-      const allowance = !lunchOv && !rec?.collected &&
+      const allowance = !rec?.collected &&
         (sheetAllowance(resById.get(m.id), day.date) ?? noCatering.has(m.id))
-      if (onSheet === false && !allowance && !lunchOv && !rec?.collected && !rec?.note) continue
-      const entitled = lunchOv ?? onSheet ?? !noCatering.has(m.id)
+      if (onSheet === false && !allowance && !rec?.collected && !rec?.note) continue
+      const entitled = !lunchOff && !allowance && (onSheet ?? !noCatering.has(m.id))
       list.push({
         allowance,
         key:         `ft-${m.id}`,
@@ -253,11 +254,11 @@ export default function Catering({ store }) {
       if (!resource) continue
       if (list.some(p => p.id === resource.id)) continue
       const rec      = getRecord(day.id, resource.id)
-      const addLunchOv = getMemberOverride(day.id, resource.id)?.lunch
+      const addLunchOff = getMemberOverride(day.id, resource.id)?.lunch === false
       const addOffSet  = isOffSet(resource)
       // Off Set → not on the list unless something was recorded for them (an O still shows under Catering Allowance)
-      if (addOffSet && booking.catering !== false && !addLunchOv && !rec?.collected && !rec?.note) continue
-      const entitled = addLunchOv ?? (!addOffSet && booking.catering !== false)
+      if (addOffSet && booking.catering !== false && !rec?.collected && !rec?.note) continue
+      const entitled = !addLunchOff && !addOffSet && booking.catering !== false
       list.push({
         allowance:   !entitled && booking.catering === false && !rec?.collected,
         key:         `add-${resource.id}`,
