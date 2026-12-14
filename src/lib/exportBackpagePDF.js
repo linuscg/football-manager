@@ -53,6 +53,9 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [], inclu
   // itself; a department title is tied to its first row and can never be left
   // alone at the bottom of a column or page.
 
+  // "Executive Producer" is always written "EP" on the back page
+  const shortRole = role => role.replace(/executive\s+producer/gi, 'EP')
+
   function crewRow(m) {
     const status = m.status ?? 'work'
     const ownCall = status === 'O/C'
@@ -62,7 +65,7 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [], inclu
     const wrap   = ownCall || off ? '' : esc(hhmm(m.wrapTime || ''))
     return `<div class="${cls}">
       <div class="c-name"><span class="fit">${esc(m.name || '')}</span></div>
-      <div class="c-role"><span class="fit">${esc(m.role || '').replace(/\//g, '/<wbr>')}</span></div>
+      <div class="c-role"><span class="fit">${esc(shortRole(m.role || '')).replace(/\//g, '/<wbr>')}</span></div>
       <div class="c-time">${call}</div>
       ${includeOut ? `<div class="c-time">${wrap}</div>` : ''}
     </div>`
@@ -113,10 +116,11 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [], inclu
 
   const ftGrid  = renderSection(depts, false)
   const addGrid = renderSection(addDepts, true)
-  const addSection = addGrid ? `
+  // Kept in one piece: if it won't fit under the main crew it starts a new page
+  const addSection = addGrid ? `<div class="add-section">
     <div class="section-label section-label--add">ADDITIONAL CREW</div>
     ${addGrid}
-  ` : ''
+  </div>` : ''
 
   // ── Full HTML document ─────────────────────────────────────────────────────
 
@@ -209,6 +213,7 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [], inclu
 
   /* ── Three newspaper columns; the browser breaks them across pages ── */
   .cols { column-count: 3; column-gap: 7pt; }
+  .add-section { break-inside: avoid; page-break-inside: avoid; }
   .dept { margin-bottom: 4pt; }
   .keep, .row, .dept-head, .dept--whole { break-inside: avoid; page-break-inside: avoid; }
 
@@ -225,22 +230,23 @@ export function exportBackpagePDF({ production, day, depts, addDepts = [], inclu
   .dept-head {
     background: #1A2741;
     color: #ffffff;
-    font-size: 7pt;
+    font-size: 6pt;
     font-weight: 700;
     letter-spacing: 0.05em;
-    min-height: 12pt;
+    min-height: 10.5pt;
     padding: 1.5pt 0;
   }
   .dept-head--add { background: #4C1D95; }
   .dept-name { grid-column: 1 / 3; padding: 0 3pt; line-height: 1.1; }
-  .dept-io   { text-align: center; font-size: 6pt; opacity: 0.85; }
+  .dept-io   { text-align: center; font-size: 5pt; opacity: 0.85; }
 
-  /* ── Crew rows: one size of text, one height of row, no gridlines ──
+  /* ── Crew rows: one size of text, one height of row, light gridlines ──
      A row is always two lines tall, so a long name or position wraps inside
      it and every row stays the same height. Only text that still doesn't fit
      on two lines is shrunk (by the script below) — never cut with "…". */
-  .row { height: 18pt; font-size: 7pt; line-height: 1.1; }
-  .row > div { display: flex; align-items: center; height: 100%; padding: 0 3pt; min-width: 0; overflow: hidden; }
+  .row { height: 15pt; font-size: 6pt; line-height: 1.1; border-left: 0.5pt solid #C5CAD3; }
+  .row > div { display: flex; align-items: center; height: 100%; padding: 0 3pt; min-width: 0; overflow: hidden;
+    border-right: 0.5pt solid #C5CAD3; border-bottom: 0.5pt solid #C5CAD3; }
   .fit { display: block; min-width: 0; }   /* words are never split: too-wide text shrinks instead */
   .c-name { color: #111827; }
   .c-role { color: #4B5563; }
