@@ -571,6 +571,9 @@ export default function Backpage({ store }) {
   , [addGroupMap])
 
   // ── Excel export ───────────────────────────────────────────────────────
+  // Whether the exports carry OUT (wrap) times — remembered per browser
+  const [includeOut, setIncludeOut] = useState(() => localStorage.getItem('fm_bp_include_out') !== '0')
+
   async function handleExport() {
     if (!day || exporting) return
     setExporting(true)
@@ -608,7 +611,7 @@ export default function Backpage({ store }) {
       // Additional crew — settings key includes the "- Additional" suffix (matches UI)
       const exportAddDepts = buildDeptRows(addDepts, addGroupMap, d => `${d} - Additional`)
 
-      await exportBackpageXLSX({ production, day, depts: exportDepts, addDepts: exportAddDepts })
+      await exportBackpageXLSX({ production, day, depts: exportDepts, addDepts: exportAddDepts, includeOut })
     } catch (err) {
       console.error('[backpage] export error:', err)
       alert('Export failed — check console for details.')
@@ -652,7 +655,7 @@ export default function Backpage({ store }) {
       const exportDepts    = buildDeptRows(depts,    groupMap,    d => d)
       const exportAddDepts = buildDeptRows(addDepts, addGroupMap, d => `${d} - Additional`)
 
-      exportBackpagePDF({ production, day, depts: exportDepts, addDepts: exportAddDepts })
+      exportBackpagePDF({ production, day, depts: exportDepts, addDepts: exportAddDepts, includeOut })
     } catch (err) {
       console.error('[backpage] PDF export error:', err)
       alert('PDF export failed — check console for details.')
@@ -781,6 +784,11 @@ export default function Backpage({ store }) {
           )}
           {day && (
             <>
+              <label className="bp-out-toggle" title="Show OUT (wrap) times on the Excel and PDF exports">
+                <input type="checkbox" checked={includeOut}
+                  onChange={e => { setIncludeOut(e.target.checked); localStorage.setItem('fm_bp_include_out', e.target.checked ? '1' : '0') }} />
+                Include OUT Times
+              </label>
               <button
                 className="pm-btn pm-btn--primary pm-btn--sm"
                 onClick={handleExport}

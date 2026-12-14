@@ -8,7 +8,7 @@
  *   depts       – [{ name, members: [{ name, role, callTime, wrapTime }] }]
  *   addDepts    – same shape, rendered as a separate "Additional Crew" section
  */
-export async function exportBackpageXLSX({ production, day, depts, addDepts = [] }) {
+export async function exportBackpageXLSX({ production, day, depts, addDepts = [], includeOut = true }) {
   const XLSX = (await import('xlsx-js-style')).default
 
   // ── Colour palette (6-char RGB, no alpha) ───────────────────────────────
@@ -29,6 +29,7 @@ export async function exportBackpageXLSX({ production, day, depts, addDepts = []
   }
 
   const TIME_COLS = new Set([2, 3, 6, 7, 10, 11])
+  const OUT = includeOut ? 'OUT' : ''   // OUT column left blank when not wanted
 
   function thinBorder(col) {
     const s = { style: 'thin', color: { rgb: col } }
@@ -87,7 +88,7 @@ export async function exportBackpageXLSX({ production, day, depts, addDepts = []
           name:     m.name     || '',
           role:     m.role     || '',
           call:     m.callTime || '',
-          wrap:     m.wrapTime || '',
+          wrap:     includeOut ? (m.wrapTime || '') : '',
           excluded: m.excluded ?? false,
           status:   m.status   ?? 'work',
         })
@@ -174,7 +175,7 @@ export async function exportBackpageXLSX({ production, day, depts, addDepts = []
   // Render a column-header row (NAME | POSITION | IN | OUT × 3)
   function renderColHeader(hdrBg) {
     addRow(
-      ['NAME', 'POSITION', 'IN', 'OUT', 'NAME', 'POSITION', 'IN', 'OUT', 'NAME', 'POSITION', 'IN', 'OUT'],
+      ['NAME', 'POSITION', 'IN', OUT, 'NAME', 'POSITION', 'IN', OUT, 'NAME', 'POSITION', 'IN', OUT],
       19,
     )
     const ri = R()
