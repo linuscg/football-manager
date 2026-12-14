@@ -102,6 +102,15 @@ export default function CallSheetInfo({ store }) {
   const day = days.find(d => d.id === dayId) ?? days[0] ?? null
   function pickDay(id) { setDayId(id); localStorage.setItem('fm_csinfo_day_id', id) }
   const dayIdx = day ? days.findIndex(d => d.id === day.id) : -1
+  // "Tomorrow" = the next listed day after today (so Friday jumps to Monday);
+  // the main unit wins when several days share that date.
+  const nextDay = useMemo(() => {
+    const n = new Date()
+    const today = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`
+    const first = days.find(d => d.date > today)
+    if (!first) return null
+    return days.find(d => d.date === first.date && d.dayCategory === 'main') ?? first
+  }, [days])
 
   const [showPhones, setShowPhones] = useState(() => localStorage.getItem('fm_csinfo_phones') !== '0')
   const [copied, setCopied] = useState('')
@@ -323,6 +332,8 @@ export default function CallSheetInfo({ store }) {
           <div className="pm-h1-sub">Additional crew by department, ready to paste into the call sheet</div>
         </div>
         <div className="pm-module-head-actions">
+          <button className="pm-btn pm-btn--ghost pm-btn--sm" disabled={!nextDay || nextDay.id === day?.id}
+            title={nextDay ? dayOptionLabel(nextDay) : 'No days after today'} onClick={() => pickDay(nextDay.id)}>Jump to tomorrow</button>
           <button className="pm-btn pm-btn--ghost pm-btn--sm" disabled={dayIdx <= 0} onClick={() => pickDay(days[dayIdx - 1].id)}>‹</button>
           <select className="bp-day-select" value={day?.id ?? ''} onChange={e => pickDay(e.target.value)}>
             {days.map(d => <option key={d.id} value={d.id}>{dayOptionLabel(d)}</option>)}
