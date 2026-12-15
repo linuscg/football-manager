@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react'
-import { sheetCatered, sheetAllowance, isOffSet } from '../lib/sheetCatering'
+import { sheetCatered, sheetAllowance, isOffSet, stuntDoubleCastKeys, isStuntDoubleCountedAsCast } from '../lib/sheetCatering'
 import { useFullCrewList } from '../store/useFullCrewList'
 import { useCrewStore }         from '../store/useCrewStore'
 import { useBackpageStore }     from '../store/useBackpageStore'
@@ -68,6 +68,9 @@ export default function CateringNumbers({ store }) {
         (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)).map(b => b.resourceId)
     )
 
+    // Stunt doubles in today's scenes are counted as cast, not again as crew
+    const sdKeys = stuntDoubleCastKeys(day, castMembers)
+
     // 1. Fulltime crew — minus those excluded or not catered on this day
     const ftCount = ftcMembers.filter(m => {
       const ov = getMemberOverride(day.id, m.id)
@@ -85,7 +88,7 @@ export default function CateringNumbers({ store }) {
           b.catering !== false &&
           (day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)
         )
-        .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional' && !isOffSet(r))?.id)
+        .map(b => resources.find(r => r.id === b.resourceId && r.type === 'crew' && r.crewClass === 'additional' && !isOffSet(r) && !isStuntDoubleCountedAsCast(r, sdKeys))?.id)
         .filter(id => id && !ftIds.has(id))
     )
     const addCount = additionalIds.size
@@ -100,7 +103,7 @@ export default function CateringNumbers({ store }) {
       if (!(b.status === 'booked' || b.status === 'hold')) continue
       if (!(day.dayCategory === 'main' ? !b.dayId : b.dayId === day.id)) continue
       const r = resById.get(b.resourceId)
-      if (r && r.type === 'crew' && r.crewClass === 'additional' && !ftIds.has(r.id)) allowIds.add(r.id)
+      if (r && r.type === 'crew' && r.crewClass === 'additional' && !ftIds.has(r.id) && !isStuntDoubleCountedAsCast(r, sdKeys)) allowIds.add(r.id)
     }
     const allowance = allowIds.size
 
