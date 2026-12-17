@@ -582,6 +582,11 @@ export default function Backpage({ store }) {
   // ── Excel export ───────────────────────────────────────────────────────
   // Whether the exports carry OUT (wrap) times — remembered per browser
   const [includeOut, setIncludeOut] = useState(() => localStorage.getItem('fm_bp_include_out') !== '0')
+  // Excluded ("Ex") people are left off the page and the exports; this only
+  // brings them back into view so they can be un-ticked.
+  const [showExcluded, setShowExcluded] = useState(() => localStorage.getItem('fm_bp_show_excluded') === '1')
+  const isExcluded = m => Boolean(day && getMemberOverride(day.id, m.id)?.exclude)
+  const shown      = list => (showExcluded ? (list ?? []) : (list ?? []).filter(m => !isExcluded(m)))
 
   async function handleExport() {
     if (!day || exporting) return
@@ -597,7 +602,7 @@ export default function Backpage({ store }) {
           const deptWrap    = wrapTime        ? addMins(wrapTime,         derigMins)   : ''
           return {
             name: key,
-            members: (sourceMap[dept] ?? []).map(m => {
+            members: (sourceMap[dept] ?? []).filter(m => !isExcluded(m)).map(m => {
               const ov = getMemberOverride(day.id, m.id)
               // Use the same cross-day derivation as the UI
               const st        = getEffectiveStatus(day.id, day.dayCategory, sameDateDays, m.id, ov, getMemberOverride)
@@ -612,7 +617,7 @@ export default function Backpage({ store }) {
               }
             }),
           }
-        })
+        }).filter(d => d.members.length > 0)
       }
 
       // Fulltime crew — settings key is just the dept name
@@ -644,7 +649,7 @@ export default function Backpage({ store }) {
           const deptWrap    = wrapTime        ? addMins(wrapTime,         derigMins)   : ''
           return {
             name: key,
-            members: (sourceMap[dept] ?? []).map(m => {
+            members: (sourceMap[dept] ?? []).filter(m => !isExcluded(m)).map(m => {
               const ov = getMemberOverride(day.id, m.id)
               const st        = getEffectiveStatus(day.id, day.dayCategory, sameDateDays, m.id, ov, getMemberOverride)
               const isOffWork = st !== 'work'
@@ -658,7 +663,7 @@ export default function Backpage({ store }) {
               }
             }),
           }
-        })
+        }).filter(d => d.members.length > 0)
       }
 
       const exportDepts    = buildDeptRows(depts,    groupMap,    d => d)
@@ -674,7 +679,8 @@ export default function Backpage({ store }) {
   }
 
   // ── Lunch / Scenechronize totals (fulltime + additional) ───────────────
-  const allDayMembers      = day ? [...members, ...additionalMembers] : []
+  const allDayMembers      = day ? [...members, ...additionalMembers].filter(m => !isExcluded(m)) : []
+  const excludedCount      = day ? [...members, ...additionalMembers].filter(isExcluded).length : 0
   const totalCrew          = allDayMembers.length
   const totalLunch         = day
     ? allDayMembers.filter(m => !allowanceIds.has(m.id) && (getMemberOverride(day.id, m.id)?.lunch ?? true)).length
@@ -793,6 +799,13 @@ export default function Backpage({ store }) {
           )}
           {day && (
             <>
+              {(excludedCount > 0 || showExcluded) && (
+                <label className="bp-out-toggle" title="Excluded people are left off the back page and its exports. Tick to see them here so you can include them again">
+                  <input type="checkbox" checked={showExcluded}
+                    onChange={e => { setShowExcluded(e.target.checked); localStorage.setItem('fm_bp_show_excluded', e.target.checked ? '1' : '0') }} />
+                  Show excluded ({excludedCount})
+                </label>
+              )}
               <label className="bp-out-toggle" title="Show OUT (wrap) times on the Excel and PDF exports">
                 <input type="checkbox" checked={includeOut}
                   onChange={e => { setIncludeOut(e.target.checked); localStorage.setItem('fm_bp_include_out', e.target.checked ? '1' : '0') }} />
@@ -871,11 +884,11 @@ export default function Backpage({ store }) {
 
           {/* Fulltime crew */}
           <div className="bp-body">
-            {depts.map(dept => (
+            {depts.filter(dept => shown(groupMap[dept]).length > 0).map(dept => (
               <DeptSection
                 key={`ftc-${dept}`}
                 dept={dept}
-                members={groupMap[dept]}
+                members={shown(groupMap[dept])}
                 dayId={day.id}
                 generalCall={day.generalCall}
                 wrapTime={wrapTime}
@@ -892,19 +905,19 @@ export default function Backpage({ store }) {
 
           {/* Additional crew — each dept gets a "- Additional" suffix so its
               pre-call/derig settings are stored separately from fulltime */}
-          {additionalMembers.length > 0 && (
+          {shown(additionalMembers).length > 0 && (
             <>
               <div className="bp-additional-header">
                 <span className="bp-additional-title">Additional Crew</span>
-                <span className="bp-additional-count">{additionalMembers.length}</span>
+                <span className="bp-additional-count">{shown(additionalMembers).length}</span>
                 <span className="bp-additional-sub">booked via Crew Gantt</span>
               </div>
               <div className="bp-body">
-                {addDepts.map(dept => (
+                {addDepts.filter(dept => shown(addGroupMap[dept]).length > 0).map(dept => (
                   <DeptSection
                     key={`add-${dept}`}
                     dept={`${dept} - Additional`}
-                    members={addGroupMap[dept]}
+                    members={shown(addGroupMap[dept])}
                     dayId={day.id}
                     generalCall={day.generalCall}
                     wrapTime={wrapTime}
